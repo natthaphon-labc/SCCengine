@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <radialGradient id="golfShine" cx="36%" cy="30%" r="68%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#f1f5f9"/>
+      <stop offset="85%" stop-color="#cbd5e1"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </radialGradient>
+    <radialGradient id="dimple" cx="30%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#94a3b8" stop-opacity="0.85"/>
+      <stop offset="60%" stop-color="#cbd5e1" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.9"/>
+    </radialGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="125%" height="125%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#091428" flood-opacity="0.3"/>
+    </filter>
+  </defs>
+  <!-- Outer Golf Ball -->
+  <circle cx="32" cy="32" r="28" fill="url(#golfShine)" filter="url(#shadow)" stroke="#cbd5e1" stroke-width="1.2"/>
+  <!-- Dimples Pattern -->
+  <!-- Row 1 (Top) -->
+  <circle cx="26" cy="11" r="1.7" fill="url(#dimple)"/>
+  <circle cx="32" cy="10" r="1.7" fill="url(#dimple)"/>
+  <circle cx="38" cy="11" r="1.7" fill="url(#dimple)"/>
+  <!-- Row 2 -->
+  <circle cx="20" cy="16" r="1.9" fill="url(#dimple)"/>
+  <circle cx="27" cy="16" r="2.0" fill="url(#dimple)"/>
+  <circle cx="34" cy="16" r="2.0" fill="url(#dimple)"/>
+  <circle cx="41" cy="16" r="1.9" fill="url(#dimple)"/>
+  <circle cx="47" cy="17" r="1.8" fill="url(#dimple)"/>
+  <!-- Row 3 -->
+  <circle cx="14" cy="22" r="2.0" fill="url(#dimple)"/>
+  <circle cx="22" cy="22" r="2.2" fill="url(#dimple)"/>
+  <circle cx="30" cy="22" r="2.3" fill="url(#dimple)"/>
+  <circle cx="38" cy="22" r="2.3" fill="url(#dimple)"/>
+  <circle cx="46" cy="22" r="2.1" fill="url(#dimple)"/>
+  <!-- Row 4 (Center - Equator) -->
+  <circle cx="10" cy="29" r="1.9" fill="url(#dimple)"/>
+  <circle cx="17" cy="28" r="2.2" fill="url(#dimple)"/>
+  <circle cx="25" cy="28" r="2.4" fill="url(#dimple)"/>
+  <circle cx="33" cy="28" r="2.4" fill="url(#dimple)"/>
+  <circle cx="41" cy="28" r="2.4" fill="url(#dimple)"/>
+  <circle cx="49" cy="29" r="2.1" fill="url(#dimple)"/>
+  <!-- Row 5 (Below Equator) -->
+  <circle cx="11" cy="36" r="1.9" fill="url(#dimple)"/>
+  <circle cx="19" cy="35" r="2.3" fill="url(#dimple)"/>
+  <circle cx="27" cy="35" r="2.4" fill="url(#dimple)"/>
+  <circle cx="35" cy="35" r="2.4" fill="url(#dimple)"/>
+  <circle cx="43" cy="35" r="2.3" fill="url(#dimple)"/>
+  <circle cx="51" cy="36" r="2.0" fill="url(#dimple)"/>
+  <!-- Row 6 -->
+  <circle cx="15" cy="42" r="2.0" fill="url(#dimple)"/>
+  <circle cx="23" cy="42" r="2.2" fill="url(#dimple)"/>
+  <circle cx="31" cy="42" r="2.3" fill="url(#dimple)"/>
+  <circle cx="39" cy="42" r="2.3" fill="url(#dimple)"/>
+  <circle cx="47" cy="42" r="2.0" fill="url(#dimple)"/>
+  <!-- Row 7 -->
+  <circle cx="20" cy="48" r="1.9" fill="url(#dimple)"/>
+  <circle cx="28" cy="48" r="2.0" fill="url(#dimple)"/>
+  <circle cx="36" cy="48" r="2.0" fill="url(#dimple)"/>
+  <circle cx="43" cy="48" r="1.8" fill="url(#dimple)"/>
+  <!-- Row 8 (Bottom) -->
+  <circle cx="26" cy="53" r="1.7" fill="url(#dimple)"/>
+  <circle cx="32" cy="54" r="1.7" fill="url(#dimple)"/>
+  <circle cx="38" cy="53" r="1.7" fill="url(#dimple)"/>
+</svg>
