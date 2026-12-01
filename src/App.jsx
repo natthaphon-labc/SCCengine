@@ -38,7 +38,16 @@ import {
   ChevronUp,
   ChevronDown,
   Menu,
+  Megaphone,
 } from 'lucide-react';
+import TrainingDocumentViewer from './components/TrainingDocumentViewer';
+import {
+  deleteTrainingFile,
+  formatFileSize,
+  normalizeChapterAttachments,
+  parseTrainingExternalUrl,
+  saveTrainingFile,
+} from './utils/trainingFileStore';
 
 // ==================== TRANSLATIONS (DEFAULT: ENGLISH, SWITCHABLE TO THAI) ====================
 const TRANSLATIONS = {
@@ -124,6 +133,9 @@ const TRANSLATIONS = {
     visEveryone: 'Everyone (All Depts)',
     visDept: 'Specific Departments',
     visUsers: 'Specific Employees',
+    highlightEveryone: 'Everyone (All)',
+    highlightCaddies: 'Caddies Only',
+    highlightStaff: 'Staff Only',
     selectDeptHelp: 'Select which departments can see this room:',
     selectUsersHelp: 'Select which employees can see this room:',
   },
@@ -209,6 +221,9 @@ const TRANSLATIONS = {
     visEveryone: 'ทุกคน (All)',
     visDept: 'เฉพาะแผนกที่เลือก',
     visUsers: 'เฉพาะบุคคลที่เลือก',
+    highlightEveryone: 'ทุกคน',
+    highlightCaddies: 'เฉพาะแคดดี้',
+    highlightStaff: 'เฉพาะพนักงาน',
     selectDeptHelp: 'เลือกแผนกที่มีสิทธิ์มองเห็นห้องนี้:',
     selectUsersHelp: 'เลือกพนักงานที่มีสิทธิ์มองเห็นห้องนี้:',
   },
@@ -1302,8 +1317,12 @@ export default function App() {
   const [editingChapter, setEditingChapter] = useState(null);
   const [chapTitle, setChapTitle] = useState('');
   const [chapDesc, setChapDesc] = useState('');
-  const [chapFileName, setChapFileName] = useState('');
-  const [chapFileUrl, setChapFileUrl] = useState('');
+  const [chapAttachments, setChapAttachments] = useState([]);
+  const [chapAttachTab, setChapAttachTab] = useState('upload'); // 'upload' | 'google'
+  const [chapLinkInput, setChapLinkInput] = useState('');
+  const [chapLinkTitle, setChapLinkTitle] = useState('');
+  const [chapUploadBusy, setChapUploadBusy] = useState(false);
+  const [chapAttachError, setChapAttachError] = useState('');
   const [chapVisType, setChapVisType] = useState('all');
   const [chapAllowedIds, setChapAllowedIds] = useState([]);
   const [chapPassingScore, setChapPassingScore] = useState(70);
@@ -1315,6 +1334,7 @@ export default function App() {
   const [quizAnswers, setQuizAnswers] = useState({});
   const [quizResult, setQuizResult] = useState(null);
   const [progressModalChapter, setProgressModalChapter] = useState(null);
+  const [quizExportError, setQuizExportError] = useState('');
 
   // Calendar Highlight State
   const [calYear, setCalYear] = useState(2026);
@@ -1325,7 +1345,7 @@ export default function App() {
   const [hlDetail, setHlDetail] = useState('');
   const [hlColor, setHlColor] = useState('blue');
   const [hlVisType, setHlVisType] = useState('all');
-  const [hlAllowedIds, setHlAllowedIds] = useState([]);
+  const [hlDepartment, setHlDepartment] = useState('');
 
   // Admin User Management Form State
   const [adminEditUserId, setAdminEditUserId] = useState(null);
@@ -1335,12 +1355,14 @@ export default function App() {
   const [uPosition, setUPosition] = useState('');
   const [uCourse, setUCourse] = useState('');
   const [uPassword, setUPassword] = useState('');
+  const [uIsAdmin, setUIsAdmin] = useState(false);
 
   // Admin User List Category, Search, Sidebar & Data Table State
   const [adminActiveMenu, setAdminActiveMenu] = useState('users'); // 'users' | 'user-form' | 'org'
   const [adminSidebarOpen, setAdminSidebarOpen] = useState(false);
   const [adminSelectedCourse, setAdminSelectedCourse] = useState('ALL');
   const [adminSelectedDept, setAdminSelectedDept] = useState('ALL');
+  const [adminSelectedRole, setAdminSelectedRole] = useState('ALL');
   const [adminUserSearch, setAdminUserSearch] = useState('');
   const [adminSortField, setAdminSortField] = useState('empId');
   const [adminSortDir, setAdminSortDir] = useState('asc');
@@ -1374,13 +1396,21 @@ export default function App() {
     currentUser?.role === 'caddie' ||
     (currentUser?.position || '').toLowerCase() === 'caddie';
 
+  const hasTrainingEditorAccess =
+    !isCaddieUser &&
+    ((caddieSettings.editorDepartments || []).some(
+      (d) => d.toLowerCase() === (currentUser?.position || '').toLowerCase()
+    ) ||
+      (caddieSettings.editorUserIds || []).includes(currentUser?.id));
+
   const canSeeCaddieTraining =
     currentUser?.role === 'admin' ||
     isCaddieUser ||
     (caddieSettings.visibleDepartments || []).some(
       (d) => d.toLowerCase() === (currentUser?.position || '').toLowerCase()
     ) ||
-    (caddieSettings.visibleUserIds || []).includes(currentUser?.id);
+    (caddieSettings.visibleUserIds || []).includes(currentUser?.id) ||
+    hasTrainingEditorAccess;
 
   useEffect(() => {
     if (railView === 'book' && !canSeeCaddieTraining) {
@@ -1388,13 +1418,7 @@ export default function App() {
     }
   }, [railView, canSeeCaddieTraining]);
 
-  const canManageTraining =
-    !isCaddieUser &&
-    (currentUser?.role === 'admin' ||
-      (caddieSettings.editorDepartments || []).some(
-        (d) => d.toLowerCase() === (currentUser?.position || '').toLowerCase()
-      ) ||
-      (caddieSettings.editorUserIds || []).includes(currentUser?.id));
+  const canManageTraining = currentUser?.role === 'admin' || hasTrainingEditorAccess;
 
   // ==================== HELPER: LANGUAGE SWITCHER BUTTON ====================
   const LanguageToggle = () => (
@@ -1635,16 +1659,30 @@ export default function App() {
 
     const isAutoCaddie = /^\d{3}$/.test(uEmpId.trim());
 
+    const resolveBaseRole = (empId, position) =>
+      /^\d{3}$/.test(String(empId || '').trim()) ||
+      String(position || '').trim().toLowerCase() === 'caddie'
+        ? 'caddie'
+        : 'staff';
+
+    const handleToggleAdminRole = (targetUser) => {
+      if (targetUser.id === 'u-1' || targetUser.id === currentUser.id) return;
+      const nextRole =
+        targetUser.role === 'admin'
+          ? resolveBaseRole(targetUser.empId, targetUser.position)
+          : 'admin';
+      setUsers(
+        users.map((item) => (item.id === targetUser.id ? { ...item, role: nextRole } : item))
+      );
+    };
+
     const handleSaveAdminUser = (e) => {
       e.preventDefault();
       if (!uEmpId.trim() || !uFullName.trim() || !uPassword.trim()) return;
       const autoCaddie = /^\d{3}$/.test(uEmpId.trim());
       const finalPosition = autoCaddie ? 'Caddie' : uPosition.trim() || 'Staff';
-      const finalRole = autoCaddie
-        ? 'caddie'
-        : finalPosition.toUpperCase() === 'IT' || finalPosition.toLowerCase() === 'admin'
-        ? 'admin'
-        : 'staff';
+      const baseRole = resolveBaseRole(uEmpId, finalPosition);
+      const finalRole = uIsAdmin ? 'admin' : baseRole;
 
       if (adminEditUserId) {
         setUsers(
@@ -1690,6 +1728,7 @@ export default function App() {
       setUPosition('');
       setUCourse('');
       setUPassword('');
+      setUIsAdmin(false);
       setShowAddDeptInput(false);
       setShowEditDeptInput(false);
       setShowAddCourseInput(false);
@@ -1705,6 +1744,7 @@ export default function App() {
       setUPosition('');
       setUCourse('');
       setUPassword('');
+      setUIsAdmin(false);
       setShowAddDeptInput(false);
       setShowEditDeptInput(false);
       setShowAddCourseInput(false);
@@ -1720,6 +1760,9 @@ export default function App() {
         adminSelectedDept !== 'ALL' &&
         (u.position || '').toLowerCase() !== adminSelectedDept.toLowerCase()
       ) {
+        return false;
+      }
+      if (adminSelectedRole !== 'ALL' && u.role !== adminSelectedRole) {
         return false;
       }
       if (adminUserSearch.trim()) {
@@ -1799,11 +1842,7 @@ export default function App() {
     ];
 
     const previewPosition = isAutoCaddie ? 'Caddie' : uPosition || 'Staff';
-    const previewRole = isAutoCaddie
-      ? 'caddie'
-      : previewPosition.toUpperCase() === 'IT' || previewPosition.toLowerCase() === 'admin'
-      ? 'admin'
-      : 'staff';
+    const previewRole = uIsAdmin ? 'admin' : isAutoCaddie ? 'caddie' : 'staff';
 
     return (
       <div className="min-h-screen flex flex-col bg-[#F7F8FA] text-[#1F2328]">
@@ -1915,6 +1954,12 @@ export default function App() {
                     <div className="text-sm font-bold text-gray-900">{users.length}</div>
                   </div>
                   <div className="bg-white p-2 rounded-lg border border-gray-100">
+                    <div className="text-[10px] text-gray-400">Admin</div>
+                    <div className="text-sm font-bold text-amber-600">
+                      {users.filter((u) => u.role === 'admin').length}
+                    </div>
+                  </div>
+                  <div className="bg-white p-2 rounded-lg border border-gray-100">
                     <div className="text-[10px] text-gray-400">
                       {lang === 'th' ? 'แคดดี้' : 'Caddies'}
                     </div>
@@ -1924,15 +1969,11 @@ export default function App() {
                   </div>
                   <div className="bg-white p-2 rounded-lg border border-gray-100">
                     <div className="text-[10px] text-gray-400">
-                      {lang === 'th' ? 'แผนก' : 'Depts'}
+                      {lang === 'th' ? 'แผนก / สนาม' : 'Depts / Courses'}
                     </div>
-                    <div className="text-sm font-bold text-[#1D63ED]">{departments.length}</div>
-                  </div>
-                  <div className="bg-white p-2 rounded-lg border border-gray-100">
-                    <div className="text-[10px] text-gray-400">
-                      {lang === 'th' ? 'สนามกอล์ฟ' : 'Courses'}
+                    <div className="text-sm font-bold text-[#1D63ED]">
+                      {departments.length} / {courses.length}
                     </div>
-                    <div className="text-sm font-bold text-amber-600">{courses.length}</div>
                   </div>
                 </div>
               </div>
@@ -2029,7 +2070,7 @@ export default function App() {
                         )}
                       </div>
 
-                      {/* Department Dropdown */}
+                      {/* Department & Role Dropdowns */}
                       <div className="flex flex-wrap items-center gap-2">
                         <select
                           value={adminSelectedDept}
@@ -2052,6 +2093,28 @@ export default function App() {
                               </option>
                             );
                           })}
+                        </select>
+
+                        <select
+                          value={adminSelectedRole}
+                          onChange={(e) => {
+                            setAdminSelectedRole(e.target.value);
+                            setAdminPage(1);
+                          }}
+                          className="text-xs border border-gray-200 rounded-lg px-2.5 py-2 bg-white text-gray-800 font-medium focus:outline-none focus:border-[#4B89F3]"
+                        >
+                          <option value="ALL">
+                            🛡️ {lang === 'th' ? 'ทุกสิทธิ์ (All Roles)' : 'All Roles'}
+                          </option>
+                          <option value="admin">
+                            ⭐ Admin ({users.filter((u) => u.role === 'admin').length})
+                          </option>
+                          <option value="staff">
+                            👤 {lang === 'th' ? 'พนักงาน' : 'Staff'} ({users.filter((u) => u.role === 'staff').length})
+                          </option>
+                          <option value="caddie">
+                            ⛳ {lang === 'th' ? 'แคดดี้' : 'Caddie'} ({users.filter((u) => u.role === 'caddie').length})
+                          </option>
                         </select>
                       </div>
                     </div>
@@ -2105,12 +2168,16 @@ export default function App() {
                         );
                       })}
 
-                      {(adminSelectedCourse !== 'ALL' || adminSelectedDept !== 'ALL' || adminUserSearch) && (
+                      {(adminSelectedCourse !== 'ALL' ||
+                        adminSelectedDept !== 'ALL' ||
+                        adminSelectedRole !== 'ALL' ||
+                        adminUserSearch) && (
                         <button
                           type="button"
                           onClick={() => {
                             setAdminSelectedCourse('ALL');
                             setAdminSelectedDept('ALL');
+                            setAdminSelectedRole('ALL');
                             setAdminUserSearch('');
                             setAdminPage(1);
                           }}
@@ -2138,6 +2205,7 @@ export default function App() {
                         onClick={() => {
                           setAdminSelectedCourse('ALL');
                           setAdminSelectedDept('ALL');
+                          setAdminSelectedRole('ALL');
                           setAdminUserSearch('');
                           setAdminPage(1);
                         }}
@@ -2223,6 +2291,15 @@ export default function App() {
                                         {renderSortIcon('position')}
                                       </div>
                                     </th>
+                                    <th
+                                      onClick={() => handleSortColumn('role')}
+                                      className="py-2.5 px-4 cursor-pointer hover:bg-gray-100 transition"
+                                    >
+                                      <div className="flex items-center gap-1.5">
+                                        <span>{lang === 'th' ? 'สิทธิ์' : 'Role'}</span>
+                                        {renderSortIcon('role')}
+                                      </div>
+                                    </th>
                                     <th className="py-2.5 px-4 hidden md:table-cell">{t.phone}</th>
                                     <th className="py-2.5 px-4">{t.passwordLabel}</th>
                                     <th className="py-2.5 px-4 text-right">Actions</th>
@@ -2256,11 +2333,58 @@ export default function App() {
                                           {u.position}
                                         </span>
                                       </td>
+                                      <td className="py-2.5 px-4">
+                                        {u.role === 'admin' ? (
+                                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                                            <ShieldCheck className="w-3 h-3" />
+                                            <span>Admin</span>
+                                          </span>
+                                        ) : u.role === 'caddie' ? (
+                                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                            Caddie
+                                          </span>
+                                        ) : (
+                                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-gray-100 text-gray-600 border border-gray-200">
+                                            Staff
+                                          </span>
+                                        )}
+                                      </td>
                                       <td className="py-2.5 px-4 text-gray-500 hidden md:table-cell">
                                         {u.phone || '-'}
                                       </td>
                                       <td className="py-2.5 px-4 font-mono text-gray-600">{u.password}</td>
-                                      <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
+                                      <td className="py-2.5 px-4 text-right space-x-1.5 whitespace-nowrap">
+                                        {u.id !== 'u-1' && u.id !== currentUser.id && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleToggleAdminRole(u)}
+                                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium cursor-pointer border transition ${
+                                              u.role === 'admin'
+                                                ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                                                : 'bg-white text-gray-700 border-gray-200 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-200'
+                                            }`}
+                                            title={
+                                              u.role === 'admin'
+                                                ? lang === 'th'
+                                                  ? 'ถอดสิทธิ์ Admin'
+                                                  : 'Revoke Admin'
+                                                : lang === 'th'
+                                                ? 'เพิ่มสิทธิ์ Admin'
+                                                : 'Grant Admin'
+                                            }
+                                          >
+                                            <ShieldCheck className="w-3 h-3" />
+                                            <span>
+                                              {u.role === 'admin'
+                                                ? lang === 'th'
+                                                  ? 'ถอด Admin'
+                                                  : 'Revoke Admin'
+                                                : lang === 'th'
+                                                ? '+ Admin'
+                                                : '+ Admin'}
+                                            </span>
+                                          </button>
+                                        )}
                                         <button
                                           type="button"
                                           onClick={() => {
@@ -2271,6 +2395,7 @@ export default function App() {
                                             setUPosition(u.position);
                                             setUCourse(u.course || '');
                                             setUPassword(u.password);
+                                            setUIsAdmin(u.role === 'admin');
                                             setShowAddDeptInput(false);
                                             setShowEditDeptInput(false);
                                             setShowAddCourseInput(false);
@@ -2440,8 +2565,15 @@ export default function App() {
                         <select
                           value={uPosition}
                           onChange={(e) => {
-                            setUPosition(e.target.value);
+                            const val = e.target.value;
+                            setUPosition(val);
                             setShowEditDeptInput(false);
+                            if (
+                              !adminEditUserId &&
+                              (val.toUpperCase() === 'IT' || val.toLowerCase() === 'admin')
+                            ) {
+                              setUIsAdmin(true);
+                            }
                           }}
                           required
                           className="flex-1 min-w-[160px] text-xs border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:border-[#4B89F3] text-gray-800"
@@ -2542,6 +2674,48 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Admin Permission Toggle */}
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5">
+                    <label
+                      className={`flex items-start gap-3 ${
+                        adminEditUserId === 'u-1' || adminEditUserId === currentUser.id
+                          ? 'cursor-not-allowed opacity-80'
+                          : 'cursor-pointer'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={adminEditUserId === 'u-1' ? true : uIsAdmin}
+                        disabled={adminEditUserId === 'u-1' || adminEditUserId === currentUser.id}
+                        onChange={(e) => setUIsAdmin(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 rounded border-amber-300 text-amber-600 focus:ring-amber-500 cursor-pointer"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900">
+                          <ShieldCheck className="w-4 h-4 text-amber-600 shrink-0" />
+                          <span>
+                            {lang === 'th'
+                              ? 'เพิ่มสิทธิ์ผู้ดูแลระบบ (Admin Permission)'
+                              : 'Grant Admin Permission'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-amber-800/80 mt-0.5 leading-relaxed">
+                          {adminEditUserId === 'u-1'
+                            ? lang === 'th'
+                              ? 'บัญชีผู้ดูแลระบบหลัก (Primary Admin) ไม่สามารถถอดสิทธิ์ Admin ได้'
+                              : 'Primary Admin account cannot have Admin permission removed.'
+                            : adminEditUserId === currentUser.id
+                            ? lang === 'th'
+                              ? 'ไม่สามารถถอดสิทธิ์ Admin ของบัญชีที่กำลังใช้งานอยู่ได้'
+                              : 'Cannot revoke Admin permission from your own active account.'
+                            : lang === 'th'
+                            ? 'เปิดใช้งานเพื่อให้ผู้ใช้นี้เข้าหน้า Admin, เห็นข้อมูลทุกสนามกอล์ฟ และจัดการผู้ใช้/เนื้อหาได้ทั้งหมด ไม่ว่าจะอยู่แผนกใด'
+                            : 'Allow this user to access the Admin Portal, view all golf courses, and manage users and content regardless of department.'}
+                        </p>
+                      </div>
+                    </label>
+                  </div>
+
                   <div className="flex gap-2 pt-3 border-t border-gray-100">
                     <button
                       type="button"
@@ -2549,7 +2723,7 @@ export default function App() {
                         resetAdminUserForm();
                         setAdminActiveMenu('users');
                       }}
-                      className="px-4 py-2 text-xs border border-gray-200 rounded-lg text-gray-600 hover:bg-gray-50 cursor-pointer"
+                      className="px-4 py-2 text-xs border border-[#D5D5D5] rounded-lg text-gray-600 hover:bg-gray-50 cursor-pointer"
                     >
                       {t.cancel}
                     </button>
@@ -2603,6 +2777,12 @@ export default function App() {
                       >
                         ⛳ {uCourse || '--'}
                       </span>
+                      {previewRole === 'admin' && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                          <ShieldCheck className="w-3 h-3" />
+                          <span>Admin</span>
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-gray-500 space-y-1 pt-2 border-t border-gray-200/70">
                       <div>
@@ -2870,7 +3050,7 @@ export default function App() {
                     setShowAddDeptInput(false);
                     setNewDeptInputName('');
                   }}
-                  className="px-3.5 py-2 text-xs text-gray-600 border border-gray-200 rounded-lg hover:bg-gray-50 cursor-pointer"
+                  className="px-3.5 py-2 text-xs text-gray-600 border border-[#D5D5D5] rounded-lg hover:bg-gray-50 cursor-pointer"
                 >
                   {t.cancel}
                 </button>
@@ -2955,7 +3135,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setShowEditDeptInput(false)}
-                    className="px-3.5 py-2 text-xs text-gray-600 border border-gray-200 rounded-lg hover:bg-gray-50 cursor-pointer"
+                    className="px-3.5 py-2 text-xs text-gray-600 border border-[#D5D5D5] rounded-lg hover:bg-gray-50 cursor-pointer"
                   >
                     {t.cancel}
                   </button>
@@ -3030,7 +3210,7 @@ export default function App() {
                     setShowAddCourseInput(false);
                     setNewCourseInputName('');
                   }}
-                  className="px-3.5 py-2 text-xs text-gray-600 border border-gray-200 rounded-lg hover:bg-gray-50 cursor-pointer"
+                  className="px-3.5 py-2 text-xs text-gray-600 border border-[#D5D5D5] rounded-lg hover:bg-gray-50 cursor-pointer"
                 >
                   {t.cancel}
                 </button>
@@ -3116,7 +3296,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setShowEditCourseInput(false)}
-                    className="px-3.5 py-2 text-xs text-gray-600 border border-gray-200 rounded-lg hover:bg-gray-50 cursor-pointer"
+                    className="px-3.5 py-2 text-xs text-gray-600 border border-[#D5D5D5] rounded-lg hover:bg-gray-50 cursor-pointer"
                   >
                     {t.cancel}
                   </button>
@@ -3269,9 +3449,9 @@ export default function App() {
   const unreadNotifCount = myNotifications.filter((n) => !n.isRead).length;
 
   const visibleChapters = chapters.filter((ch) => {
-    if (currentUser.role === 'admin') return true;
+    if (canManageTraining) return true;
     if (ch.visibilityType === 'all') return true;
-    return ch.allowedUserIds.includes(currentUser.id);
+    return (ch.allowedUserIds || []).includes(currentUser.id);
   });
 
   const canSeeHighlight = (hl) => {
@@ -3279,7 +3459,15 @@ export default function App() {
     if (hl.visibilityType === 'all') return true;
     if (hl.visibilityType === 'caddie' && currentUser.role === 'caddie') return true;
     if (hl.visibilityType === 'staff' && currentUser.role === 'staff') return true;
-    if (hl.visibilityType === 'specific' && hl.allowedUserIds.includes(currentUser.id)) return true;
+    if (
+      hl.visibilityType === 'departments' &&
+      (hl.allowedDepartments || []).some(
+        (department) => department.toLowerCase() === (currentUser.position || '').toLowerCase()
+      )
+    ) {
+      return true;
+    }
+    if (hl.visibilityType === 'specific' && (hl.allowedUserIds || []).includes(currentUser.id)) return true;
     return false;
   };
   const visibleHighlights = highlights.filter(canSeeHighlight).filter(matchesCourse);
@@ -3513,8 +3701,11 @@ export default function App() {
     setEditingChapter(null);
     setChapTitle(`Chapter ${chapters.length + 1}: `);
     setChapDesc('');
-    setChapFileName('');
-    setChapFileUrl('');
+    setChapAttachments([]);
+    setChapAttachTab('upload');
+    setChapLinkInput('');
+    setChapLinkTitle('');
+    setChapAttachError('');
     setChapVisType('all');
     setChapAllowedIds([]);
     setChapPassingScore(70);
@@ -3533,8 +3724,11 @@ export default function App() {
     setEditingChapter(ch);
     setChapTitle(ch.title);
     setChapDesc(ch.description);
-    setChapFileName(ch.fileName || '');
-    setChapFileUrl(ch.fileUrl || '');
+    setChapAttachments(normalizeChapterAttachments(ch));
+    setChapAttachTab('upload');
+    setChapLinkInput('');
+    setChapLinkTitle('');
+    setChapAttachError('');
     setChapVisType(ch.visibilityType);
     setChapAllowedIds(ch.allowedUserIds || []);
     setChapPassingScore(ch.passingScore || 70);
@@ -3542,12 +3736,92 @@ export default function App() {
     setChapterModalOpen(true);
   };
 
+  const handleUploadChapterFiles = async (e) => {
+    const fileList = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (fileList.length === 0) return;
+
+    setChapUploadBusy(true);
+    setChapAttachError('');
+    try {
+      const uploaded = [];
+      for (const f of fileList) {
+        const saved = await saveTrainingFile(f);
+        uploaded.push({
+          id: saved.id,
+          name: saved.name,
+          mimeType: saved.type,
+          size: saved.size,
+          fileStorageId: saved.id,
+          url: '',
+          sourceType: 'upload',
+        });
+      }
+      setChapAttachments((prev) => [
+        ...prev.filter((att) => att.sourceType !== 'placeholder'),
+        ...uploaded,
+      ]);
+    } catch (err) {
+      setChapAttachError(
+        (lang === 'th' ? 'อัปโหลดไฟล์ไม่สำเร็จ: ' : 'Upload failed: ') +
+          (err?.message || 'Unknown error')
+      );
+    } finally {
+      setChapUploadBusy(false);
+    }
+  };
+
+  const handleAddChapterLink = () => {
+    const parsed = parseTrainingExternalUrl(chapLinkInput);
+    if (!parsed.isValid) {
+      setChapAttachError(
+        lang === 'th'
+          ? 'กรุณากรอกลิงก์ URL ที่ถูกต้อง (เช่น Google Docs, Sheets, Slides หรือ Drive)'
+          : 'Please enter a valid URL (e.g. Google Docs, Sheets, Slides, or Drive).'
+      );
+      return;
+    }
+    setChapAttachError('');
+    const newAtt = {
+      id: `link-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: chapLinkTitle.trim() || parsed.defaultTitle || 'Google Document',
+      url: parsed.openUrl,
+      mimeType: '',
+      size: 0,
+      fileStorageId: '',
+      sourceType: 'link',
+    };
+    setChapAttachments((prev) => [
+      ...prev.filter((att) => att.sourceType !== 'placeholder'),
+      newAtt,
+    ]);
+    setChapLinkInput('');
+    setChapLinkTitle('');
+  };
+
+  const handleRemoveChapterAttachment = (att) => {
+    setChapAttachments((prev) => prev.filter((item) => item.id !== att.id));
+  };
+
   const handleSaveChapter = (e) => {
     e.preventDefault();
     if (!chapTitle.trim()) return;
     const validQuestions = chapQuestions.filter((q) => q.question.trim() !== '');
+    const primaryAtt = chapAttachments[0] || null;
 
     if (editingChapter) {
+      const previousIds = normalizeChapterAttachments(editingChapter)
+        .map((a) => a.fileStorageId)
+        .filter(Boolean);
+      const nextIds = new Set(
+        chapAttachments.map((a) => a.fileStorageId).filter(Boolean)
+      );
+      previousIds.forEach((oldId) => {
+        if (!nextIds.has(oldId)) {
+          deleteTrainingFile(oldId).catch(() => {});
+        }
+      });
+
       setChapters(
         chapters.map((c) =>
           c.id === editingChapter.id
@@ -3555,8 +3829,9 @@ export default function App() {
                 ...c,
                 title: chapTitle.trim(),
                 description: chapDesc.trim(),
-                fileName: chapFileName,
-                fileUrl: chapFileUrl,
+                fileName: primaryAtt?.name || '',
+                fileUrl: primaryAtt?.url || '',
+                attachments: chapAttachments,
                 visibilityType: chapVisType,
                 allowedUserIds: chapVisType === 'specific' ? chapAllowedIds : [],
                 passingScore: Number(chapPassingScore) || 70,
@@ -3571,8 +3846,9 @@ export default function App() {
         chapterNumber: chapters.length + 1,
         title: chapTitle.trim(),
         description: chapDesc.trim(),
-        fileName: chapFileName,
-        fileUrl: chapFileUrl,
+        fileName: primaryAtt?.name || '',
+        fileUrl: primaryAtt?.url || '',
+        attachments: chapAttachments,
         visibilityType: chapVisType,
         allowedUserIds: chapVisType === 'specific' ? chapAllowedIds : [],
         passingScore: Number(chapPassingScore) || 70,
@@ -3645,6 +3921,57 @@ export default function App() {
     if (closeModal) setReadingChapter(null);
   };
 
+  const handleExportQuizResults = async (chapter, format) => {
+    setQuizExportError('');
+    try {
+      const XLSX = await import('xlsx');
+      const headers =
+        lang === 'th'
+          ? ['รหัสพนักงาน', 'ชื่อ', 'แผนก', 'สนาม', 'คะแนน (%)', 'ผลสอบ']
+          : ['Employee ID', 'Name', 'Department', 'Course', 'Score (%)', 'Result'];
+      const rows = (chapter.completedByUserIds || []).map((userId) => {
+        const user = users.find((item) => item.id === userId);
+        const score = chapter.quizScores?.[userId];
+        return [
+          user?.empId || userId,
+          user?.fullName || '',
+          user?.position || '',
+          user?.course || '',
+          typeof score === 'number' ? score : '',
+          lang === 'th' ? 'ผ่าน' : 'Passed',
+        ];
+      });
+      const worksheet = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Quiz Results');
+      const fileName = (chapter.title || 'quiz-results')
+        .replace(/[\\/:*?"<>|]+/g, '-')
+        .trim()
+        .replace(/\s+/g, '-');
+
+      if (format === 'csv') {
+        const csv = `\uFEFF${XLSX.utils.sheet_to_csv(worksheet)}`;
+        const url = URL.createObjectURL(
+          new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+        );
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `${fileName || 'quiz-results'}.csv`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } else {
+        XLSX.writeFile(workbook, `${fileName || 'quiz-results'}.xlsx`);
+      }
+    } catch (error) {
+      setQuizExportError(
+        (lang === 'th' ? 'ส่งออกไม่สำเร็จ: ' : 'Export failed: ') +
+          (error?.message || 'Unknown error')
+      );
+    }
+  };
+
   // ==================== HANDLERS: CALENDAR HIGHLIGHT ====================
   const handleAddHighlight = (e) => {
     e.preventDefault();
@@ -3658,7 +3985,7 @@ export default function App() {
       color: hlColor,
       course: currentUser?.course || 'OC',
       visibilityType: hlVisType,
-      allowedUserIds: hlVisType === 'specific' ? hlAllowedIds : [],
+      allowedDepartments: hlVisType === 'departments' && hlDepartment ? [hlDepartment] : [],
       createdBy: currentUser.fullName,
     };
     setHighlights([...highlights, newHl]);
@@ -3711,7 +4038,7 @@ export default function App() {
         {/* LEFTMOST NAVIGATION RAIL */}
         <aside className="order-2 md:order-1 w-full md:w-[74px] h-16 md:h-auto bg-white md:bg-[#F7F8FA] border-t md:border-t-0 md:border-r border-gray-200/80 flex md:flex-col items-center justify-around md:justify-start py-1 md:py-5 gap-1 md:gap-4 shrink-0 select-none z-20">
           {[
-            { id: 'home', icon: Home, color: 'text-[#4B89F3]', label: t.navHome },
+            { id: 'home', icon: Megaphone, color: 'text-[#4B89F3]', label: t.navHome },
             { id: 'camera', icon: Video, color: 'text-emerald-600', label: t.navCamera },
             ...(canSeeCaddieTraining
               ? [{ id: 'book', icon: BookOpen, color: 'text-rose-500', label: t.navBook }]
@@ -3734,7 +4061,7 @@ export default function App() {
                 className={`w-14 md:w-12 h-12 rounded-2xl flex flex-col items-center justify-center relative transition cursor-pointer ${
                   active
                     ? 'bg-blue-50/80 md:bg-white shadow-xs border border-gray-200/80'
-                    : 'hover:bg-white/60 opacity-75 hover:opacity-100'
+                    : 'hover:bg-white/60'
                 }`}
                 title={item.label}
               >
@@ -3992,7 +4319,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => setComposerMode(null)}
-                              className="px-3 py-1.5 text-xs text-gray-600 hover:bg-gray-100 rounded-lg"
+                              className="px-3 py-1.5 text-xs text-gray-600 border border-[#D5D5D5] hover:bg-gray-100 rounded-lg"
                             >
                               {t.cancel}
                             </button>
@@ -4101,7 +4428,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => setMeetComposerOpen(false)}
-                              className="px-3 py-1.5 text-xs text-gray-600 hover:bg-gray-100 rounded-lg"
+                              className="px-3 py-1.5 text-xs text-gray-600 border border-[#D5D5D5] hover:bg-gray-100 rounded-lg"
                             >
                               {t.cancel}
                             </button>
@@ -4370,7 +4697,7 @@ export default function App() {
                                                 <button
                                                   type="button"
                                                   onClick={() => setEditingReply(null)}
-                                                  className="px-2 py-1 text-[11px] text-gray-500 hover:text-gray-700"
+                                                  className="px-2 py-1 text-[11px] text-gray-500 border border-[#D5D5D5] rounded-lg hover:text-gray-700"
                                                 >
                                                   {t.cancel}
                                                 </button>
@@ -4612,9 +4939,87 @@ export default function App() {
         {/* ==================== VIEW 3: BOOK (CADDIE CHAPTERS + POST-TEST QUIZ + CHECKMARK) ==================== */}
         {railView === 'book' && (
           <main className="order-1 md:order-2 flex-1 p-3 sm:p-6 overflow-y-auto">
-            <div className="max-w-4xl mx-auto space-y-5">
-              <div className="bg-white rounded-2xl border border-gray-200/90 p-5 flex flex-wrap items-center justify-between gap-4 shadow-2xs">
-                <div>
+            <div
+              className={`mx-auto grid grid-cols-1 gap-4 items-stretch ${
+                canManageTraining
+                  ? 'max-w-[1600px] xl:grid-cols-[260px_minmax(0,1fr)]'
+                  : 'max-w-4xl'
+              }`}
+            >
+              {canManageTraining && (
+                <aside className="h-full bg-white rounded-2xl border border-gray-200/90 p-4 space-y-4">
+                  <div>
+                    <h2 className="text-sm font-bold text-gray-900">
+                      {lang === 'th' ? 'จัดการเนื้อหาอบรม' : 'Training tools'}
+                    </h2>
+                    <p className="text-[11px] text-gray-500 mt-1">
+                      {lang === 'th'
+                        ? 'อัปโหลดเอกสาร สร้างบทเรียน และแบบทดสอบ'
+                        : 'Upload materials, lessons, and quizzes.'}
+                    </p>
+                  </div>
+                  <button
+                    onClick={openCreateChapter}
+                    className="w-full bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-semibold px-3 py-2.5 rounded-xl flex items-center justify-center gap-2 transition cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" />
+                    {lang === 'th' ? 'อัปโหลด / สร้างเนื้อหา' : 'Upload / Create Content'}
+                  </button>
+                  {currentUser.role === 'admin' && (
+                    <button
+                      onClick={() => setCaddiePermModalOpen(true)}
+                      className="w-full bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-semibold px-3 py-2.5 rounded-xl flex items-center justify-center gap-2 transition cursor-pointer"
+                    >
+                      <ShieldCheck className="w-4 h-4 text-[#4B89F3]" />
+                      {lang === 'th' ? 'กำหนดสิทธิ์ผู้จัดการเนื้อหา' : 'Manage Content Access'}
+                    </button>
+                  )}
+                  <div className="border-t border-gray-100 pt-4 space-y-3">
+                    <div>
+                      <h2 className="text-sm font-bold text-gray-900">
+                        {lang === 'th' ? 'ตรวจสอบแบบทดสอบ' : 'Quiz review'}
+                      </h2>
+                      <p className="text-[11px] text-gray-500 mt-1">
+                        {lang === 'th'
+                          ? 'เลือกหัวข้อเพื่อดูรายชื่อผู้สอบและส่งออกผล'
+                          : 'Select a topic to view learners and export results.'}
+                      </p>
+                    </div>
+                    <div className="space-y-2">
+                      {visibleChapters
+                        .filter((chapter) => (chapter.quizQuestions || []).length > 0)
+                        .map((chapter) => (
+                          <button
+                            key={chapter.id}
+                            onClick={() => {
+                              setProgressModalChapter(chapter);
+                              setQuizExportError('');
+                            }}
+                            className="w-full text-left p-3 rounded-xl border border-gray-200 hover:border-[#4B89F3] hover:bg-blue-50/40 transition"
+                          >
+                            <span className="block text-xs font-semibold text-gray-800">
+                              {chapter.title}
+                            </span>
+                            <span className="block text-[11px] text-gray-500 mt-1">
+                              {(chapter.completedByUserIds || []).length}{' '}
+                              {lang === 'th' ? 'คนผ่าน' : 'passed'}
+                            </span>
+                          </button>
+                        ))}
+                      {visibleChapters.every(
+                        (chapter) => (chapter.quizQuestions || []).length === 0
+                      ) && (
+                        <p className="text-xs text-gray-400 py-3 text-center">
+                          {lang === 'th' ? 'ยังไม่มีหัวข้อแบบทดสอบ' : 'No quiz topics yet.'}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </aside>
+              )}
+
+              <section className="min-w-0 space-y-5">
+                <div className="bg-white rounded-2xl border border-gray-200/90 p-5 shadow-2xs">
                   <span className="text-xs font-bold bg-rose-50 text-rose-600 px-2.5 py-0.5 rounded-full">
                     {t.caddieAcademyBadge}
                   </span>
@@ -4624,133 +5029,121 @@ export default function App() {
                   <p className="text-xs text-gray-500 mt-0.5">{t.caddiePageDesc}</p>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  {canManageTraining && (
-                    <>
-                      <button
-                        onClick={() => setCaddiePermModalOpen(true)}
-                        className="bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-semibold px-3.5 py-2.5 rounded-xl flex items-center gap-1.5 shadow-2xs transition cursor-pointer"
-                        title="กำหนดสิทธิ์การมองเห็นและผู้จัดการ Caddie Training"
-                      >
-                        <ShieldCheck className="w-4 h-4 text-[#4B89F3]" />
-                        <span>{t.caddiePermBtn}</span>
-                      </button>
-                      <button
-                        onClick={openCreateChapter}
-                        className="bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-semibold px-4 py-2.5 rounded-xl flex items-center gap-1.5 shadow-xs transition cursor-pointer"
-                      >
-                        <Plus className="w-4 h-4" /> {t.createChapterBtn}
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
+                {visibleChapters.length === 0 ? (
+                  <div className="bg-white rounded-2xl border border-gray-200 p-10 text-center text-xs text-gray-400">
+                    No caddie chapters assigned to your account yet.
+                  </div>
+                ) : (
+                  <div className="grid gap-4">
+                    {visibleChapters.map((chap) => {
+                      const isCompletedByMe = (chap.completedByUserIds || []).includes(currentUser.id);
+                      const myScore = chap.quizScores?.[currentUser.id];
+                      const questionCount = chap.quizQuestions?.length || 0;
+                      const canManage = canManageTraining;
 
-              {visibleChapters.length === 0 ? (
-                <div className="bg-white rounded-2xl border border-gray-200 p-10 text-center text-xs text-gray-400">
-                  No caddie chapters assigned to your account yet.
-                </div>
-              ) : (
-                <div className="grid gap-4">
-                  {visibleChapters.map((chap) => {
-                    const isCompletedByMe = chap.completedByUserIds.includes(currentUser.id);
-                    const myScore = chap.quizScores?.[currentUser.id];
-                    const questionCount = chap.quizQuestions?.length || 0;
-                    const canManage = canManageTraining && (currentUser.role === 'admin' || chap.createdBy === currentUser.fullName || (caddieSettings.editorDepartments || []).includes(currentUser.position));
+                      return (
+                        <div
+                          key={chap.id}
+                          className={`bg-white rounded-2xl border p-5 transition shadow-2xs ${
+                            isCompletedByMe
+                              ? 'border-emerald-300 bg-emerald-50/15'
+                              : 'border-gray-200/90'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="space-y-1.5 flex-1 min-w-[240px]">
+                              <div className="flex flex-wrap items-center gap-2">
+                                {isCompletedByMe ? (
+                                  <span className="inline-flex items-center gap-1 bg-emerald-100 text-emerald-700 text-xs font-bold px-2.5 py-0.5 rounded-full">
+                                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                                    {t.completedBadge}
+                                    {typeof myScore === 'number' ? ` (${myScore}%)` : ''}
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 bg-gray-100 text-gray-600 text-xs font-medium px-2.5 py-0.5 rounded-full">
+                                    <Clock className="w-3.5 h-3.5" /> {t.pendingBadge}
+                                  </span>
+                                )}
 
-                    return (
-                      <div
-                        key={chap.id}
-                        className={`bg-white rounded-2xl border p-5 transition shadow-2xs ${
-                          isCompletedByMe
-                            ? 'border-emerald-300 bg-emerald-50/15'
-                            : 'border-gray-200/90'
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="space-y-1.5 flex-1 min-w-[240px]">
-                            <div className="flex flex-wrap items-center gap-2">
-                              {isCompletedByMe ? (
-                                <span className="inline-flex items-center gap-1 bg-emerald-100 text-emerald-700 text-xs font-bold px-2.5 py-0.5 rounded-full">
-                                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                                  {t.completedBadge}
-                                  {typeof myScore === 'number' ? ` (${myScore}%)` : ''}
+                                <span className="text-[11px] bg-blue-50 text-[#4B89F3] px-2 py-0.5 rounded-md font-medium">
+                                  {chap.visibilityType === 'all'
+                                    ? t.visibleAll
+                                    : `${t.visibleSpecific} (${(chap.allowedUserIds || []).length})`}
                                 </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 bg-gray-100 text-gray-600 text-xs font-medium px-2.5 py-0.5 rounded-full">
-                                  <Clock className="w-3.5 h-3.5" /> {t.pendingBadge}
-                                </span>
-                              )}
 
-                              <span className="text-[11px] bg-blue-50 text-[#4B89F3] px-2 py-0.5 rounded-md font-medium">
-                                {chap.visibilityType === 'all'
-                                  ? t.visibleAll
-                                  : `${t.visibleSpecific} (${chap.allowedUserIds.length})`}
-                              </span>
+                                {questionCount > 0 && (
+                                  <span className="text-[11px] bg-purple-50 text-purple-700 px-2 py-0.5 rounded-md font-medium flex items-center gap-1">
+                                    <Award className="w-3 h-3" /> Quiz: {questionCount} Qs (Pass{' '}
+                                    {chap.passingScore || 70}%)
+                                  </span>
+                                )}
+                              </div>
 
-                              {questionCount > 0 && (
-                                <span className="text-[11px] bg-purple-50 text-purple-700 px-2 py-0.5 rounded-md font-medium flex items-center gap-1">
-                                  <Award className="w-3 h-3" /> Quiz: {questionCount} Qs (Pass{' '}
-                                  {chap.passingScore || 70}%)
-                                </span>
-                              )}
+                              <h3 className="text-base font-bold text-gray-900 pt-1">
+                                {chap.title}
+                              </h3>
+                              <p className="text-xs text-gray-600 leading-relaxed">
+                                {chap.description}
+                              </p>
+
+                              {(() => {
+                                const chapAtts = normalizeChapterAttachments(chap);
+                                if (chapAtts.length === 0) return null;
+                                return (
+                                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                    {chapAtts.map((att, attIdx) => (
+                                      <span
+                                        key={att.id || attIdx}
+                                        className="inline-flex items-center gap-1.5 text-[11px] text-rose-700 bg-rose-50 border border-rose-200/70 px-2.5 py-0.5 rounded-lg"
+                                      >
+                                        <FileText className="w-3 h-3 shrink-0" />
+                                        <span className="max-w-[220px] truncate">{att.name}</span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                );
+                              })()}
                             </div>
 
-                            <h3 className="text-base font-bold text-gray-900 pt-1">
-                              {chap.title}
-                            </h3>
-                            <p className="text-xs text-gray-600 leading-relaxed">
-                              {chap.description}
-                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                onClick={() => openStudyChapter(chap)}
+                                className="bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-semibold px-4 py-2 rounded-xl flex items-center gap-1.5 transition cursor-pointer"
+                              >
+                                <BookOpen className="w-3.5 h-3.5" />
+                                {isCompletedByMe ? t.reviewChapterBtn : t.studyChapterBtn}
+                              </button>
 
-                            {chap.fileName && (
-                              <div className="inline-flex items-center gap-1.5 text-[11px] text-rose-600 bg-rose-50 px-2.5 py-1 rounded-lg mt-1">
-                                <FileText className="w-3.5 h-3.5" /> Attachment: {chap.fileName}
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              onClick={() => openStudyChapter(chap)}
-                              className="bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-semibold px-4 py-2 rounded-xl flex items-center gap-1.5 transition cursor-pointer"
-                            >
-                              <BookOpen className="w-3.5 h-3.5" />
-                              {isCompletedByMe ? t.reviewChapterBtn : t.studyChapterBtn}
-                            </button>
-
-                            {canManage && (
-                              <>
-                                <button
-                                  onClick={() => setProgressModalChapter(chap)}
-                                  className="px-3 py-2 rounded-xl border border-gray-200 hover:bg-gray-50 text-xs font-medium text-gray-700 flex items-center gap-1 cursor-pointer"
-                                >
-                                  <Users className="w-3.5 h-3.5 text-emerald-600" />
-                                  {t.resultsBtn} ({chap.completedByUserIds.length})
-                                </button>
-                                <button
-                                  onClick={() => openEditChapter(chap)}
-                                  className="p-2 rounded-xl border border-gray-200 hover:bg-gray-50 text-gray-600"
-                                >
-                                  <Edit3 className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  onClick={() =>
-                                    setChapters(chapters.filter((c) => c.id !== chap.id))
-                                  }
-                                  className="p-2 rounded-xl border border-gray-200 hover:bg-rose-50 text-rose-600"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </>
-                            )}
+                              {canManage && (
+                                <>
+                                  <button
+                                    onClick={() => openEditChapter(chap)}
+                                    className="p-2 rounded-xl border border-gray-200 hover:bg-gray-50 text-gray-600"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    onClick={() => {
+                                      normalizeChapterAttachments(chap)
+                                        .map((a) => a.fileStorageId)
+                                        .filter(Boolean)
+                                        .forEach((fid) => deleteTrainingFile(fid).catch(() => {}));
+                                      setChapters(chapters.filter((c) => c.id !== chap.id));
+                                    }}
+                                    className="p-2 rounded-xl border border-gray-200 hover:bg-rose-50 text-rose-600"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
             </div>
           </main>
         )}
@@ -4831,7 +5224,7 @@ export default function App() {
                         setHlDetail('');
                         setHlColor('blue');
                         setHlVisType('all');
-                        setHlAllowedIds([]);
+                        setHlDepartment('');
                       }}
                       className={`p-1.5 sm:p-2 cursor-pointer transition flex flex-col overflow-hidden group relative ${
                         isToday
@@ -4951,7 +5344,12 @@ export default function App() {
 
       {/* ==================== MODAL: PROFILE POPUP ==================== */}
       {profileModalOpen && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setProfileModalOpen(false);
+          }}
+        >
           <form
             onSubmit={handleSaveProfile}
             className="bg-white rounded-2xl max-w-md w-full p-5 shadow-xl space-y-4"
@@ -5041,7 +5439,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setProfileModalOpen(false)}
-                  className="px-3 py-1.5 text-xs border rounded-lg text-gray-600"
+                  className="px-3 py-1.5 text-xs border border-[#D5D5D5] rounded-lg text-gray-600"
                 >
                   {t.cancel}
                 </button>
@@ -5059,7 +5457,12 @@ export default function App() {
 
       {/* ==================== MODAL: EDIT HOME POST (WITH CALENDAR & CLOCK DROPDOWNS) ==================== */}
       {editingPost && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setEditingPost(null);
+          }}
+        >
           <form
             onSubmit={handleSaveEditedPost}
             className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-xl space-y-3"
@@ -5117,7 +5520,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setEditingPost(null)}
-                className="px-3 py-1.5 text-xs border rounded-lg"
+                className="px-3 py-1.5 text-xs border border-[#D5D5D5] rounded-lg"
               >
                 {t.cancel}
               </button>
@@ -5134,7 +5537,12 @@ export default function App() {
 
       {/* ==================== MODAL: EDIT MEETING POST (WITH CALENDAR & CLOCK DROPDOWNS) ==================== */}
       {editingMeeting && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setEditingMeeting(null);
+          }}
+        >
           <form
             onSubmit={handleSaveEditedMeeting}
             className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-xl space-y-3"
@@ -5183,7 +5591,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setEditingMeeting(null)}
-                className="px-3 py-1.5 text-xs border rounded-lg"
+                className="px-3 py-1.5 text-xs border border-[#D5D5D5] rounded-lg"
               >
                 {t.cancel}
               </button>
@@ -5200,7 +5608,12 @@ export default function App() {
 
       {/* ==================== MODAL: CREATE / EDIT CADDIE CHAPTER + QUIZ BUILDER ==================== */}
       {chapterModalOpen && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setChapterModalOpen(false);
+          }}
+        >
           <form
             onSubmit={handleSaveChapter}
             className="bg-white rounded-2xl max-w-2xl w-full p-5 shadow-xl max-h-[92vh] flex flex-col space-y-3"
@@ -5239,21 +5652,162 @@ export default function App() {
                 />
               </div>
 
-              <div>
-                <label className="block font-semibold text-gray-700 mb-1">
-                  Attachment (PDF / Image)
-                </label>
-                <input
-                  type="file"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) {
-                      setChapFileName(f.name);
-                      setChapFileUrl(URL.createObjectURL(f));
-                    }
-                  }}
-                  className="w-full border border-gray-200 rounded-lg p-2"
-                />
+              <div className="p-3.5 rounded-xl border border-blue-200/80 bg-blue-50/30 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block font-bold text-gray-800">
+                    {lang === 'th'
+                      ? 'เอกสารประกอบการอบรม (PDF, Word, Excel, PowerPoint, รูปภาพ หรือ Google Docs/Sheets/Slides)'
+                      : 'Training Materials (PDF, Word, Excel, PowerPoint, Image, or Google Docs/Sheets/Slides)'}
+                  </label>
+                  <div className="inline-flex rounded-lg bg-white border border-gray-200 p-0.5 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChapAttachTab('upload');
+                        setChapAttachError('');
+                      }}
+                      className={`px-2.5 py-1 rounded-md flex items-center gap-1 cursor-pointer transition ${
+                        chapAttachTab === 'upload'
+                          ? 'bg-[#4B89F3] text-white'
+                          : 'text-gray-600 hover:text-gray-900'
+                      }`}
+                    >
+                      <Upload className="w-3 h-3" />
+                      <span>{lang === 'th' ? 'อัปโหลดไฟล์' : 'Upload File'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChapAttachTab('google');
+                        setChapAttachError('');
+                      }}
+                      className={`px-2.5 py-1 rounded-md flex items-center gap-1 cursor-pointer transition ${
+                        chapAttachTab === 'google'
+                          ? 'bg-[#4B89F3] text-white'
+                          : 'text-gray-600 hover:text-gray-900'
+                      }`}
+                    >
+                      <Globe className="w-3 h-3" />
+                      <span>{lang === 'th' ? 'ลิงก์ Google / เว็บ' : 'Google / Web Link'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {chapAttachTab === 'upload' ? (
+                  <div className="space-y-1.5">
+                    <label className="flex flex-col items-center justify-center border-2 border-dashed border-blue-200 hover:border-[#4B89F3] bg-white rounded-xl p-4 cursor-pointer transition text-center">
+                      <Upload className="w-5 h-5 text-[#4B89F3] mb-1" />
+                      <span className="text-xs font-semibold text-gray-800">
+                        {chapUploadBusy
+                          ? lang === 'th'
+                            ? 'กำลังบันทึกไฟล์...'
+                            : 'Saving files...'
+                          : lang === 'th'
+                          ? 'คลิกเพื่อเลือกไฟล์ (เลือกได้หลายไฟล์)'
+                          : 'Click to select files (multiple supported)'}
+                      </span>
+                      <span className="text-[11px] text-gray-500 mt-0.5">
+                        PDF (.pdf), Word (.docx), Excel (.xlsx, .xls, .csv), PowerPoint (.pptx), Text (.txt), Image (.png, .jpg)
+                      </span>
+                      <input
+                        type="file"
+                        multiple
+                        accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt,.md,.png,.jpg,.jpeg,.webp,.gif"
+                        onChange={handleUploadChapterFiles}
+                        disabled={chapUploadBusy}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <div className="space-y-2 bg-white p-3 rounded-xl border border-gray-200">
+                    <input
+                      type="text"
+                      placeholder={
+                        lang === 'th'
+                          ? 'ชื่อเอกสาร (ไม่บังคับ) เช่น คู่มือแคดดี้ Google Docs'
+                          : 'Display title (optional), e.g. Training Sheet'
+                      }
+                      value={chapLinkTitle}
+                      onChange={(e) => setChapLinkTitle(e.target.value)}
+                      className="w-full text-xs border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:border-[#4B89F3]"
+                    />
+                    <div className="flex gap-2">
+                      <input
+                        type="url"
+                        placeholder="https://docs.google.com/document/d/... หรือ sheets / presentation / drive"
+                        value={chapLinkInput}
+                        onChange={(e) => setChapLinkInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddChapterLink();
+                          }
+                        }}
+                        className="flex-1 text-xs border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:border-[#4B89F3]"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddChapterLink}
+                        className="px-3.5 py-2 rounded-lg bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-semibold shrink-0 cursor-pointer"
+                      >
+                        + {lang === 'th' ? 'เพิ่มลิงก์' : 'Add Link'}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-gray-500">
+                      {lang === 'th'
+                        ? 'รองรับ Google Docs, Google Sheets, Google Slides, Google Forms, Google Drive และลิงก์ PDF/YouTube (แนะนำให้ตั้งสิทธิ์แชร์ใน Google เป็น "ทุกคนที่มีลิงก์ดูได้")'
+                        : 'Supports Google Docs, Sheets, Slides, Forms, Drive, PDF URLs, and YouTube. Set Google sharing to "Anyone with the link can view".'}
+                    </p>
+                  </div>
+                )}
+
+                {chapAttachError && (
+                  <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 px-3 py-2 rounded-lg">
+                    {chapAttachError}
+                  </div>
+                )}
+
+                {chapAttachments.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-gray-600">
+                      {lang === 'th' ? `ไฟล์และลิงก์ที่แนบไว้ (${chapAttachments.length})` : `Attached Materials (${chapAttachments.length})`}
+                    </div>
+                    {chapAttachments.map((att) => (
+                      <div
+                        key={att.id}
+                        className="flex items-center justify-between gap-2 bg-white border border-gray-200 rounded-lg px-3 py-2 text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {att.sourceType === 'link' ? (
+                            <Globe className="w-3.5 h-3.5 text-[#4B89F3] shrink-0" />
+                          ) : (
+                            <FileText className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                          )}
+                          <span className="font-medium text-gray-800 truncate">{att.name}</span>
+                          {att.size > 0 && (
+                            <span className="text-[10px] text-gray-400 shrink-0">
+                              ({formatFileSize(att.size)})
+                            </span>
+                          )}
+                          {att.sourceType === 'placeholder' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 shrink-0">
+                              Sample
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveChapterAttachment(att)}
+                          className="p-1 text-gray-400 hover:text-rose-600 rounded cursor-pointer shrink-0"
+                          title={lang === 'th' ? 'ลบรายการนี้' : 'Remove'}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Access Control */}
@@ -5427,7 +5981,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setChapterModalOpen(false)}
-                className="px-3 py-1.5 text-xs border rounded-lg"
+                className="px-3 py-1.5 text-xs border border-[#D5D5D5] rounded-lg"
               >
                 {t.cancel}
               </button>
@@ -5444,8 +5998,13 @@ export default function App() {
 
       {/* ==================== MODAL: STUDY CHAPTER & TAKE QUIZ ==================== */}
       {readingChapter && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <div
+          className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-3 sm:p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setReadingChapter(null);
+          }}
+        >
+          <div className="bg-white rounded-2xl max-w-4xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
             <div className="px-5 py-3.5 border-b border-gray-200 flex items-center justify-between">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="text-[11px] font-bold bg-blue-50 text-[#4B89F3] px-2 py-0.5 rounded shrink-0">
@@ -5467,23 +6026,16 @@ export default function App() {
             {/* STEP 1: LESSON CONTENT */}
             {studyStep === 'lesson' && (
               <>
-                <div className="p-6 overflow-y-auto flex-1 space-y-4">
+                <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-4">
                   <p className="text-sm text-gray-800 leading-relaxed whitespace-pre-line">
                     {readingChapter.description}
                   </p>
 
-                  {readingChapter.fileUrl ? (
-                    <iframe
-                      src={readingChapter.fileUrl}
-                      title={readingChapter.title}
-                      className="w-full h-72 rounded-xl border border-gray-200"
-                    />
-                  ) : readingChapter.fileName ? (
-                    <div className="p-4 rounded-xl bg-rose-50/60 border border-rose-200 text-xs text-rose-800 flex items-center gap-2">
-                      <FileText className="w-4 h-4 shrink-0" />
-                      <span>Attached Document: {readingChapter.fileName}</span>
-                    </div>
-                  ) : null}
+                  <TrainingDocumentViewer
+                    key={readingChapter.id}
+                    chapter={readingChapter}
+                    lang={lang}
+                  />
                 </div>
 
                 <div className="px-5 py-3.5 bg-gray-50 border-t border-gray-200 flex items-center justify-between">
@@ -5651,45 +6203,96 @@ export default function App() {
       )}
 
       {/* ==================== MODAL: VIEW CADDIE COMPLETION & QUIZ SCORES ==================== */}
-      {progressModalChapter && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-xl space-y-4">
+      {progressModalChapter && canManageTraining && (
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setProgressModalChapter(null);
+          }}
+        >
+          <div className="bg-white rounded-2xl max-w-2xl w-full p-5 shadow-xl space-y-4">
             <div className="flex justify-between items-center border-b pb-2.5">
               <h3 className="text-sm font-bold text-gray-900">
-                Completion & Quiz Results: {progressModalChapter.title}
+                {lang === 'th' ? 'ผลแบบทดสอบ: ' : 'Quiz results: '}
+                {progressModalChapter.title}
               </h3>
-              <button onClick={() => setProgressModalChapter(null)}>
+              <button type="button" onClick={() => setProgressModalChapter(null)}>
                 <X className="w-4 h-4 text-gray-400" />
               </button>
             </div>
 
-            <div className="max-h-72 overflow-y-auto divide-y divide-gray-100 text-xs">
-              {users
-                .filter((u) =>
-                  progressModalChapter.visibilityType === 'all'
-                    ? u.role === 'caddie'
-                    : progressModalChapter.allowedUserIds.includes(u.id)
-                )
-                .map((u) => {
-                  const done = progressModalChapter.completedByUserIds.includes(u.id);
-                  const score = progressModalChapter.quizScores?.[u.id];
-                  return (
-                    <div key={u.id} className="py-2.5 flex items-center justify-between">
-                      <div>
-                        <span className="font-bold mr-2">{u.empId}</span>
-                        <span>{u.fullName}</span>
-                      </div>
-                      {done ? (
-                        <span className="inline-flex items-center gap-1 text-emerald-600 font-bold">
-                          <CheckCircle2 className="w-4 h-4" />
-                          {typeof score === 'number' ? `Passed (${score}%)` : 'Completed'}
-                        </span>
-                      ) : (
-                        <span className="text-gray-400">Pending</span>
-                      )}
-                    </div>
-                  );
-                })}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-gray-500">
+                {(progressModalChapter.completedByUserIds || []).length}{' '}
+                {lang === 'th' ? 'คนผ่านแบบทดสอบ' : 'learners passed'}
+              </p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleExportQuizResults(progressModalChapter, 'xlsx')}
+                  className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                >
+                  {lang === 'th' ? 'ส่งออก Excel' : 'Export Excel'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportQuizResults(progressModalChapter, 'csv')}
+                  className="px-3 py-2 rounded-lg border border-gray-200 hover:bg-gray-50 text-gray-700 text-xs font-semibold"
+                >
+                  {lang === 'th' ? 'ส่งออก Google Sheets (CSV)' : 'Export for Google Sheets (CSV)'}
+                </button>
+              </div>
+            </div>
+
+            {quizExportError && (
+              <p role="alert" className="text-xs text-rose-600">
+                {quizExportError}
+              </p>
+            )}
+
+            <div className="max-h-72 overflow-y-auto border border-gray-100 rounded-xl">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-gray-50 text-gray-500 sticky top-0">
+                  <tr>
+                    <th className="p-2.5 font-semibold">{lang === 'th' ? 'รหัส' : 'Employee ID'}</th>
+                    <th className="p-2.5 font-semibold">{lang === 'th' ? 'ชื่อ' : 'Name'}</th>
+                    <th className="p-2.5 font-semibold">{lang === 'th' ? 'แผนก' : 'Department'}</th>
+                    <th className="p-2.5 font-semibold">{lang === 'th' ? 'สนาม' : 'Course'}</th>
+                    <th className="p-2.5 font-semibold">{lang === 'th' ? 'คะแนน' : 'Score'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {users
+                    .filter((user) =>
+                      (progressModalChapter.completedByUserIds || []).includes(user.id)
+                    )
+                    .map((user) => {
+                      const score = progressModalChapter.quizScores?.[user.id];
+                      return (
+                        <tr key={user.id}>
+                          <td className="p-2.5">{user.empId}</td>
+                          <td className="p-2.5 font-medium text-gray-800">{user.fullName}</td>
+                          <td className="p-2.5">{user.position}</td>
+                          <td className="p-2.5">{user.course}</td>
+                          <td className="p-2.5 font-semibold text-emerald-700">
+                            {typeof score === 'number'
+                              ? `${score}%`
+                              : lang === 'th'
+                              ? 'ผ่าน'
+                              : 'Passed'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  {(progressModalChapter.completedByUserIds || []).length === 0 && (
+                    <tr>
+                      <td colSpan="5" className="p-6 text-center text-gray-400">
+                        {lang === 'th' ? 'ยังไม่มีผู้ผ่านแบบทดสอบ' : 'No passed results yet.'}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -5697,9 +6300,14 @@ export default function App() {
 
       {/* ==================== MODAL: CALENDAR DATE HIGHLIGHT (WITH CLOCK ICON DROPDOWN) ==================== */}
       {selectedDateKey && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setSelectedDateKey(null);
+          }}
+        >
           <div className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-xl max-h-[90vh] flex flex-col space-y-4">
-            <div className="flex justify-between items-center border-b pb-2.5">
+            <div className="flex justify-between items-center pb-2.5">
               <h3 className="text-sm font-bold text-gray-900">
                 Highlight Date: {selectedDateKey}
               </h3>
@@ -5708,49 +6316,54 @@ export default function App() {
               </button>
             </div>
 
-            <div className="space-y-2 max-h-40 overflow-y-auto">
-              {visibleHighlights
-                .filter((h) => h.dateKey === selectedDateKey)
-                .map((hl) => {
-                  const c = HIGHLIGHT_COLORS[hl.color] || HIGHLIGHT_COLORS.blue;
-                  return (
-                    <div
-                      key={hl.id}
-                      className={`p-3 rounded-xl border ${c.border} ${c.bg} flex items-start justify-between gap-2 text-xs`}
-                    >
-                      <div>
-                        <div className={`font-bold ${c.text} flex items-center gap-1.5`}>
-                          <span>{hl.title}</span>
-                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/80 text-gray-700 border border-gray-200">
-                            ⛳ {hl.course || 'ALL'}
-                          </span>
+            {visibleHighlights.some((h) => h.dateKey === selectedDateKey) && (
+              <div className="space-y-2 max-h-40 overflow-y-auto">
+                {visibleHighlights
+                  .filter((h) => h.dateKey === selectedDateKey)
+                  .map((hl) => {
+                    const c = HIGHLIGHT_COLORS[hl.color] || HIGHLIGHT_COLORS.blue;
+                    return (
+                      <div
+                        key={hl.id}
+                        className={`p-3 rounded-xl border ${c.border} ${c.bg} flex items-start justify-between gap-2 text-xs`}
+                      >
+                        <div>
+                          <div className={`font-bold ${c.text} flex items-center gap-1.5`}>
+                            <span>{hl.title}</span>
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/80 text-gray-700 border border-gray-200">
+                              ⛳ {hl.course || 'ALL'}
+                            </span>
+                          </div>
+                          <div className="text-gray-700 text-[11px] mt-0.5">
+                            {hl.time && `⏰ ${hl.time} • `}
+                            {hl.detail}
+                          </div>
+                          <div className="text-[10px] text-gray-500 mt-0.5">
+                            Visible to:{' '}
+                            {hl.visibilityType === 'departments'
+                              ? (hl.allowedDepartments || []).join(', ')
+                              : hl.visibilityType}
+                          </div>
                         </div>
-                        <div className="text-gray-700 text-[11px] mt-0.5">
-                          {hl.time && `⏰ ${hl.time} • `}
-                          {hl.detail}
-                        </div>
-                        <div className="text-[10px] text-gray-500 mt-0.5">
-                          Visible to: {hl.visibilityType}
-                        </div>
+                        {(currentUser.role === 'admin' || hl.createdBy === currentUser.fullName) && (
+                          <button
+                            onClick={() =>
+                              setHighlights(highlights.filter((item) => item.id !== hl.id))
+                            }
+                            className="text-rose-600 hover:bg-white/60 p-1 rounded"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
-                      {(currentUser.role === 'admin' || hl.createdBy === currentUser.fullName) && (
-                        <button
-                          onClick={() =>
-                            setHighlights(highlights.filter((item) => item.id !== hl.id))
-                          }
-                          className="text-rose-600 hover:bg-white/60 p-1 rounded"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-            </div>
+                    );
+                  })}
+              </div>
+            )}
 
             <form
               onSubmit={handleAddHighlight}
-              className="border-t pt-3 space-y-3 text-xs overflow-y-auto"
+              className="pt-3 space-y-3 text-xs overflow-y-auto"
             >
               <div className="font-bold text-gray-800">+ Add Highlight on this Date</div>
               <input
@@ -5797,55 +6410,36 @@ export default function App() {
                 <label className="block font-bold text-gray-800">
                   Who can see this highlight?
                 </label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {[
-                    { id: 'all', label: 'Everyone (All)' },
-                    { id: 'caddie', label: 'Caddies Only' },
-                    { id: 'staff', label: 'Staff Only' },
-                    { id: 'specific', label: 'Specific People' },
-                  ].map((opt) => (
-                    <label key={opt.id} className="flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="radio"
-                        checked={hlVisType === opt.id}
-                        onChange={() => setHlVisType(opt.id)}
-                      />
-                      <span>{opt.label}</span>
-                    </label>
+                <select
+                  value={hlVisType === 'departments' ? `department:${hlDepartment}` : hlVisType}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    if (value.startsWith('department:')) {
+                      setHlVisType('departments');
+                      setHlDepartment(value.slice('department:'.length));
+                    } else {
+                      setHlVisType(value);
+                      setHlDepartment('');
+                    }
+                  }}
+                  className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-xs"
+                >
+                  <option value="all">{t.highlightEveryone}</option>
+                  <option value="caddie">{t.highlightCaddies}</option>
+                  <option value="staff">{t.highlightStaff}</option>
+                  {departments.map((department) => (
+                    <option key={department} value={`department:${department}`}>
+                      {department}
+                    </option>
                   ))}
-                </div>
-
-                {hlVisType === 'specific' && (
-                  <div className="max-h-28 overflow-y-auto bg-white border border-gray-200 rounded-lg p-2 space-y-1 mt-1">
-                    {users.map((u) => {
-                      const checked = hlAllowedIds.includes(u.id);
-                      return (
-                        <label key={u.id} className="flex items-center gap-2 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setHlAllowedIds(
-                                checked
-                                  ? hlAllowedIds.filter((id) => id !== u.id)
-                                  : [...hlAllowedIds, u.id]
-                              )
-                            }
-                          />
-                          <span className="font-bold">{u.empId}</span>
-                          <span>{u.fullName}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
+                </select>
               </div>
 
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setSelectedDateKey(null)}
-                  className="px-3 py-1.5 border rounded-lg"
+                  className="px-3 py-1.5 border border-[#D5D5D5] rounded-lg"
                 >
                   {t.cancel}
                 </button>
@@ -5863,7 +6457,18 @@ export default function App() {
 
       {/* ==================== MODAL: ADD DEPARTMENT CHANNEL ==================== */}
       {addChannelOpen && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setAddChannelOpen(false);
+              setNewChannelName('');
+              setNewChannelVisType('all');
+              setNewChannelAllowedDepts([]);
+              setNewChannelAllowedUserIds([]);
+            }
+          }}
+        >
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -6043,7 +6648,7 @@ export default function App() {
                   setNewChannelAllowedDepts([]);
                   setNewChannelAllowedUserIds([]);
                 }}
-                className="px-3.5 py-1.5 text-xs border rounded-lg hover:bg-gray-50 cursor-pointer"
+                className="px-3.5 py-1.5 text-xs border border-[#D5D5D5] rounded-lg hover:bg-gray-50 cursor-pointer"
               >
                 {t.cancel}
               </button>
@@ -6060,7 +6665,12 @@ export default function App() {
 
       {/* ==================== MODAL: EDIT DEPARTMENT CHANNEL ==================== */}
       {editingChannel && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setEditingChannel(null);
+          }}
+        >
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -6253,7 +6863,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setEditingChannel(null)}
-                className="px-3.5 py-1.5 text-xs border rounded-lg hover:bg-gray-50 cursor-pointer"
+                className="px-3.5 py-1.5 text-xs border border-[#D5D5D5] rounded-lg hover:bg-gray-50 cursor-pointer"
               >
                 {t.cancel}
               </button>
@@ -6269,8 +6879,13 @@ export default function App() {
       )}
 
       {/* ==================== MODAL: CADDIE TRAINING PERMISSIONS & EDITORS ==================== */}
-      {caddiePermModalOpen && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+      {caddiePermModalOpen && currentUser.role === 'admin' && (
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setCaddiePermModalOpen(false);
+          }}
+        >
           <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b pb-3">
               <div className="flex items-center gap-2">
