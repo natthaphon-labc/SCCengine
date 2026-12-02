@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  Home,
   Video,
   BookOpen,
   Calendar as CalendarIcon,
@@ -667,16 +667,22 @@ function DearInputDropdown({
 }
 
 // ==================== REUSABLE CLOCK ICON TIME DROPDOWN PICKER ====================
-function TimeRangePickerDropdown({ value, onChange, placeholder, lang = 'en' }) {
+function TimeRangePickerDropdown({ value, onChange, placeholder, lang = 'en', portal = false }) {
   const [open, setOpen] = useState(false);
   const [startT, setStartT] = useState('10:00');
   const [endT, setEndT] = useState('11:00');
+  const [dropdownPosition, setDropdownPosition] = useState(null);
   const containerRef = useRef(null);
+  const dropdownRef = useRef(null);
   const t = TRANSLATIONS[lang];
 
   useEffect(() => {
     const handleClickOutside = (e) => {
-      if (containerRef.current && !containerRef.current.contains(e.target)) {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(e.target) &&
+        !dropdownRef.current?.contains(e.target)
+      ) {
         setOpen(false);
       }
     };
@@ -684,10 +690,120 @@ function TimeRangePickerDropdown({ value, onChange, placeholder, lang = 'en' }) 
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  useEffect(() => {
+    if (!open || !portal) return undefined;
+
+    const updateDropdownPosition = () => {
+      const bounds = containerRef.current?.getBoundingClientRect();
+      if (!bounds) return;
+
+      const dropdownHeight = 250;
+      const dropdownWidth = 256;
+      const gap = 8;
+      const hasRoomBelow = bounds.bottom + gap + dropdownHeight <= window.innerHeight - 8;
+      setDropdownPosition({
+        top: hasRoomBelow
+          ? bounds.bottom + gap
+          : Math.max(8, bounds.top - dropdownHeight - gap),
+        left: Math.max(8, Math.min(bounds.left, window.innerWidth - dropdownWidth - 8)),
+      });
+    };
+
+    updateDropdownPosition();
+    window.addEventListener('resize', updateDropdownPosition);
+    window.addEventListener('scroll', updateDropdownPosition, true);
+    return () => {
+      window.removeEventListener('resize', updateDropdownPosition);
+      window.removeEventListener('scroll', updateDropdownPosition, true);
+    };
+  }, [open, portal]);
+
   const handleApply = (s = startT, e = endT) => {
     onChange(`${s} - ${e}`);
     setOpen(false);
   };
+
+  const timeDropdown = open ? (
+    <div
+      ref={dropdownRef}
+      className={`${
+        portal ? 'fixed z-[60]' : 'absolute left-0 mt-1.5 z-50'
+      } w-64 bg-white rounded-xl border border-gray-200 shadow-xl p-3 space-y-2.5`}
+      style={
+        portal && dropdownPosition
+          ? { top: dropdownPosition.top, left: dropdownPosition.left }
+          : undefined
+      }
+    >
+      <div className="grid grid-cols-2 gap-2 text-xs">
+        <div>
+          <div className="text-[10px] font-bold text-gray-500 mb-1">{t.startTime}</div>
+          <div className="max-h-36 overflow-y-auto border border-gray-100 rounded-lg divide-y divide-gray-50">
+            {TIME_SLOTS.map((slot) => (
+              <button
+                key={`s-${slot}`}
+                type="button"
+                onClick={() => setStartT(slot)}
+                className={`w-full py-1 px-2 text-left text-[11px] cursor-pointer ${
+                  startT === slot
+                    ? 'bg-[#4B89F3] text-white font-bold'
+                    : 'hover:bg-blue-50 text-gray-700'
+                }`}
+              >
+                {slot}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <div className="text-[10px] font-bold text-gray-500 mb-1">{t.endTime}</div>
+          <div className="max-h-36 overflow-y-auto border border-gray-100 rounded-lg divide-y divide-gray-50">
+            {TIME_SLOTS.map((slot) => (
+              <button
+                key={`e-${slot}`}
+                type="button"
+                onClick={() => setEndT(slot)}
+                className={`w-full py-1 px-2 text-left text-[11px] cursor-pointer ${
+                  endT === slot
+                    ? 'bg-[#4B89F3] text-white font-bold'
+                    : 'hover:bg-blue-50 text-gray-700'
+                }`}
+              >
+                {slot}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between pt-2 border-t border-gray-100">
+        {value ? (
+          <button
+            type="button"
+            onClick={() => {
+              onChange('');
+              setOpen(false);
+            }}
+            className="text-[11px] text-gray-400 hover:text-rose-500"
+          >
+            {t.clear}
+          </button>
+        ) : (
+          <span className="text-[11px] font-semibold text-gray-600">
+            {startT} - {endT}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={() => handleApply()}
+          className="bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-[11px] font-semibold px-3 py-1 rounded-lg cursor-pointer"
+        >
+          {t.applyTime}
+        </button>
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div ref={containerRef} className="relative w-full">
@@ -702,77 +818,9 @@ function TimeRangePickerDropdown({ value, onChange, placeholder, lang = 'en' }) 
         <Clock className="w-4 h-4 text-[#4B89F3] shrink-0" />
       </button>
 
-      {open && (
-        <div className="absolute left-0 mt-1.5 w-64 bg-white rounded-xl border border-gray-200 shadow-xl p-3 z-50 space-y-2.5">
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            <div>
-              <div className="text-[10px] font-bold text-gray-500 mb-1">{t.startTime}</div>
-              <div className="max-h-36 overflow-y-auto border border-gray-100 rounded-lg divide-y divide-gray-50">
-                {TIME_SLOTS.map((slot) => (
-                  <button
-                    key={`s-${slot}`}
-                    type="button"
-                    onClick={() => setStartT(slot)}
-                    className={`w-full py-1 px-2 text-left text-[11px] cursor-pointer ${
-                      startT === slot
-                        ? 'bg-[#4B89F3] text-white font-bold'
-                        : 'hover:bg-blue-50 text-gray-700'
-                    }`}
-                  >
-                    {slot}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <div className="text-[10px] font-bold text-gray-500 mb-1">{t.endTime}</div>
-              <div className="max-h-36 overflow-y-auto border border-gray-100 rounded-lg divide-y divide-gray-50">
-                {TIME_SLOTS.map((slot) => (
-                  <button
-                    key={`e-${slot}`}
-                    type="button"
-                    onClick={() => setEndT(slot)}
-                    className={`w-full py-1 px-2 text-left text-[11px] cursor-pointer ${
-                      endT === slot
-                        ? 'bg-[#4B89F3] text-white font-bold'
-                        : 'hover:bg-blue-50 text-gray-700'
-                    }`}
-                  >
-                    {slot}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between pt-2 border-t border-gray-100">
-            {value ? (
-              <button
-                type="button"
-                onClick={() => {
-                  onChange('');
-                  setOpen(false);
-                }}
-                className="text-[11px] text-gray-400 hover:text-rose-500"
-              >
-                {t.clear}
-              </button>
-            ) : (
-              <span className="text-[11px] font-semibold text-gray-600">
-                {startT} - {endT}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => handleApply()}
-              className="bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-[11px] font-semibold px-3 py-1 rounded-lg cursor-pointer"
-            >
-              {t.applyTime}
-            </button>
-          </div>
-        </div>
-      )}
+      {portal && timeDropdown && dropdownPosition
+        ? createPortal(timeDropdown, document.body)
+        : !portal && timeDropdown}
     </div>
   );
 }
@@ -1845,7 +1893,7 @@ export default function App() {
     const previewRole = uIsAdmin ? 'admin' : isAutoCaddie ? 'caddie' : 'staff';
 
     return (
-      <div className="min-h-screen flex flex-col bg-[#F7F8FA] text-[#1F2328]">
+      <div className="h-screen flex flex-col overflow-hidden bg-[#F7F8FA] text-[#1F2328]">
         {/* Admin Top Header */}
         <header className="bg-white border-b border-gray-200 px-4 sm:px-6 h-16 flex items-center justify-between sticky top-0 z-30 shrink-0">
           <div className="flex items-center gap-3">
@@ -1881,7 +1929,7 @@ export default function App() {
         </header>
 
         {/* Body: Left Sidebar + Remaining Main Content / Preview */}
-        <div className="flex-1 flex relative">
+        <div className="flex-1 min-h-0 flex relative overflow-hidden">
           {/* Mobile Sidebar Backdrop */}
           {adminSidebarOpen && (
             <div
@@ -1894,9 +1942,9 @@ export default function App() {
           <aside
             className={`${
               adminSidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
-            } fixed lg:static inset-y-0 left-0 top-16 lg:top-0 z-20 w-64 bg-white border-r border-gray-200 flex flex-col justify-between transition-transform duration-200 shrink-0`}
+            } fixed lg:static inset-y-0 left-0 top-16 lg:top-0 z-20 w-64 min-h-0 bg-white border-r border-gray-200 flex flex-col justify-between transition-transform duration-200 shrink-0`}
           >
-            <div className="p-4 space-y-5 overflow-y-auto">
+            <div className="p-4 space-y-5 overflow-y-auto min-h-0">
               <div>
                 <div className="text-[10px] font-bold uppercase tracking-wider text-gray-400 px-2.5 mb-2">
                   {lang === 'th' ? 'เมนูผู้ดูแลระบบ' : 'Admin Menu'}
@@ -1916,7 +1964,7 @@ export default function App() {
                           setAdminActiveMenu(item.id);
                           setAdminSidebarOpen(false);
                         }}
-                        className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                        className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-left text-xs font-semibold transition cursor-pointer ${
                           active
                             ? 'bg-blue-50 text-[#1D63ED] border border-blue-200 shadow-2xs'
                             : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900 border border-transparent'
@@ -1994,17 +2042,17 @@ export default function App() {
               </div>
               <button
                 type="button"
-                onClick={() => navigateTo('#/')}
-                className="w-full text-left px-3 py-2 rounded-lg text-xs font-medium text-gray-600 hover:bg-gray-50 flex items-center gap-2 cursor-pointer"
+                onClick={handleLogout}
+                className="w-full text-left px-3 py-2 rounded-lg text-xs font-medium text-rose-600 hover:bg-rose-50 flex items-center gap-2 cursor-pointer"
               >
-                <Home className="w-3.5 h-3.5 text-gray-400" />
-                <span>{t.backToWorkspace}</span>
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{t.logout}</span>
               </button>
             </div>
           </aside>
 
           {/* Main Content / Preview Area (Remaining Space) */}
-          <main className="flex-1 min-w-0 p-4 sm:p-6 overflow-y-auto">
+          <main className="flex-1 min-w-0 min-h-0 p-4 sm:p-6 overflow-y-auto">
             {/* ==================== TAB 1: USER DATA TABLE ==================== */}
             {adminActiveMenu === 'users' && (
               <div className="bg-white rounded-2xl border border-gray-200 shadow-2xs overflow-hidden">
@@ -6306,7 +6354,7 @@ export default function App() {
             if (event.target === event.currentTarget) setSelectedDateKey(null);
           }}
         >
-          <div className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-xl max-h-[90vh] flex flex-col space-y-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-xl max-h-[calc(100dvh-2rem)] overflow-y-auto space-y-4">
             <div className="flex justify-between items-center pb-2.5">
               <h3 className="text-sm font-bold text-gray-900">
                 Highlight Date: {selectedDateKey}
@@ -6363,7 +6411,7 @@ export default function App() {
 
             <form
               onSubmit={handleAddHighlight}
-              className="pt-3 space-y-3 text-xs overflow-y-auto"
+              className="pt-3 space-y-3 text-xs"
             >
               <div className="font-bold text-gray-800">+ Add Highlight on this Date</div>
               <input
@@ -6380,6 +6428,7 @@ export default function App() {
                   onChange={setHlTime}
                   placeholder={t.selectTime}
                   lang={lang}
+                  portal
                 />
                 <input
                   type="text"
