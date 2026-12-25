@@ -323,8 +323,14 @@ export function detectDocumentKind({ fileName = '', mimeType = '', url = '' }) {
     if (parsed.isGoogle || parsed.kind === 'video') {
       return parsed.kind;
     }
+    if (/\.(mp4|m4v|mov|webm|ogv|ogg)(?:$|[?#])/i.test(url)) {
+      return 'video';
+    }
   }
 
+  if (mime.startsWith('video/') || /\.(mp4|m4v|mov|webm|ogv|ogg)$/i.test(name)) {
+    return 'video';
+  }
   if (mime.includes('pdf') || name.endsWith('.pdf')) return 'pdf';
   if (
     mime.includes('wordprocessingml') ||

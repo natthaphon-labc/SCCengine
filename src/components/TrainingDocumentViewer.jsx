@@ -11,7 +11,28 @@ import {
   Globe,
   AlertCircle,
   Loader2,
+  Lock,
+  ChevronLeft,
+  ChevronRight,
+  RotateCw,
+  ZoomIn,
+  ZoomOut,
+  X,
 } from 'lucide-react';
+let pdfJsPromise = null;
+
+function loadPdfJs() {
+  if (!pdfJsPromise) {
+    pdfJsPromise = import('pdfjs-dist').then((module) => {
+      module.GlobalWorkerOptions.workerSrc = new URL(
+        'pdfjs-dist/build/pdf.worker.min.mjs',
+        import.meta.url
+      ).toString();
+      return module;
+    });
+  }
+  return pdfJsPromise;
+}
 import {
   detectDocumentKind,
   formatFileSize,
@@ -100,7 +121,304 @@ function getKindMeta(kind, lang) {
   }
 }
 
-export default function TrainingDocumentViewer({ chapter, lang }) {
+function PdfDocumentViewer({ src, name, lang, isExpanded, onToggleExpanded }) {
+  const canvasRef = useRef(null);
+  const viewportRef = useRef(null);
+  const [pdf, setPdf] = useState(null);
+  const [pageNumber, setPageNumber] = useState(1);
+  const [pageCount, setPageCount] = useState(0);
+  const [zoom, setZoom] = useState('fit');
+  const [rotation, setRotation] = useState(0);
+  const [rendering, setRendering] = useState(true);
+  const [pdfError, setPdfError] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    let loadingTask = null;
+    setRendering(true);
+    setPdfError('');
+    setPageNumber(1);
+    setPageCount(0);
+    setPdf(null);
+
+    const loadPdf = async () => {
+      try {
+        const pdfjsLib = await loadPdfJs();
+        if (cancelled) return;
+        loadingTask = pdfjsLib.getDocument({ url: src });
+        const loadedPdf = await loadingTask.promise;
+        if (cancelled) {
+          loadingTask.destroy().catch(() => {});
+          return;
+        }
+        setPdf(loadedPdf);
+        setPageCount(loadedPdf.numPages);
+      } catch (error) {
+        if (!cancelled) {
+          setPdfError(error?.message || 'Unable to load PDF');
+          setRendering(false);
+        }
+      }
+    };
+
+    loadPdf();
+    return () => {
+      cancelled = true;
+      loadingTask?.destroy().catch((error) => {
+        console.error('Failed to clean up PDF document:', error);
+      });
+    };
+  }, [src]);
+
+  useEffect(() => {
+    if (!pdf || !canvasRef.current || !viewportRef.current) return undefined;
+    let cancelled = false;
+    let renderTask = null;
+
+    const renderPage = async () => {
+      setRendering(true);
+      try {
+        const page = await pdf.getPage(pageNumber);
+        const baseViewport = page.getViewport({ scale: 1, rotation });
+        const availableWidth = Math.max(viewportRef.current.clientWidth - 32, 280);
+        const scale = zoom === 'fit' ? availableWidth / baseViewport.width : zoom / 100;
+        const viewport = page.getViewport({ scale, rotation });
+        const canvas = canvasRef.current;
+        const context = canvas.getContext('2d', { alpha: false });
+        const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.floor(viewport.width * pixelRatio);
+        canvas.height = Math.floor(viewport.height * pixelRatio);
+        canvas.style.width = `${viewport.width}px`;
+        canvas.style.height = `${viewport.height}px`;
+        context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+        renderTask = page.render({ canvasContext: context, viewport });
+        await renderTask.promise;
+      } catch (error) {
+        if (!cancelled && error?.name !== 'RenderingCancelledException') {
+          setPdfError(error?.message || 'Unable to render PDF page');
+        }
+      } finally {
+        if (!cancelled) setRendering(false);
+      }
+    };
+
+    renderPage();
+    return () => {
+      cancelled = true;
+      renderTask?.cancel();
+    };
+  }, [pdf, pageNumber, zoom, rotation, isExpanded]);
+
+  const setPage = (nextPage) => setPageNumber(Math.min(Math.max(nextPage, 1), pageCount));
+  const zoomIn = () => setZoom((current) => (current === 'fit' ? 125 : Math.min(current + 25, 300)));
+  const zoomOut = () => setZoom((current) => (current === 'fit' ? 75 : Math.max(current - 25, 50)));
+
+  return (
+    <div className="flex flex-col bg-[#f3f4f6]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-white px-3 py-2 text-xs">
+        <div className="flex items-center gap-1.5">
+          <button type="button" onClick={() => setPage(pageNumber - 1)} disabled={pageNumber <= 1} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100 disabled:opacity-30" title="Previous page">
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+          <span className="min-w-16 text-center font-semibold text-gray-700">
+            {pageCount ? `${pageNumber} / ${pageCount}` : '—'}
+          </span>
+          <button type="button" onClick={() => setPage(pageNumber + 1)} disabled={pageNumber >= pageCount} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100 disabled:opacity-30" title="Next page">
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button type="button" onClick={zoomOut} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100" title="Zoom out"><ZoomOut className="h-4 w-4" /></button>
+          <span className="min-w-12 text-center font-semibold text-gray-600">{zoom === 'fit' ? 'พอดี' : `${zoom}%`}</span>
+          <button type="button" onClick={zoomIn} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100" title="Zoom in"><ZoomIn className="h-4 w-4" /></button>
+          <button type="button" onClick={() => setZoom('fit')} className="rounded-md border border-gray-200 px-2 py-1 font-semibold text-gray-600 hover:bg-gray-50">{lang === 'th' ? 'พอดีความกว้าง' : 'Fit width'}</button>
+          <button
+            type="button"
+            onClick={onToggleExpanded}
+            className="inline-flex items-center gap-1 rounded-md border border-gray-200 px-2 py-1 font-semibold text-gray-600 hover:bg-gray-50"
+            title={isExpanded ? (lang === 'th' ? 'ย่อเอกสาร' : 'Exit full screen') : (lang === 'th' ? 'ดูเอกสารเต็มจอ' : 'View full screen')}
+          >
+            {isExpanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            <span>{isExpanded ? (lang === 'th' ? 'ย่อ' : 'Exit') : (lang === 'th' ? 'เต็มจอ' : 'Full screen')}</span>
+          </button>
+          <button type="button" onClick={() => setRotation((value) => (value + 90) % 360)} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100" title="Rotate"><RotateCw className="h-4 w-4" /></button>
+        </div>
+      </div>
+      <div ref={viewportRef} className={`${isExpanded ? 'h-[calc(100vh-150px)]' : 'h-[480px]'} relative overflow-auto p-4`}>
+        {rendering && <div className="absolute inset-0 z-10 flex items-center justify-center bg-gray-100/70 text-xs text-gray-500"><Loader2 className="mr-2 h-5 w-5 animate-spin text-[#4B89F3]" />{lang === 'th' ? 'กำลังแสดงเอกสาร...' : 'Rendering document...'}</div>}
+        {pdfError ? (
+          <div className="space-y-3">
+            <div className="mx-auto max-w-lg rounded-xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-700">
+              <p className="font-semibold">{lang === 'th' ? 'ตัวอ่านเอกสารแบบใหม่เปิดไฟล์นี้ไม่ได้' : 'The new document viewer could not open this file'}</p>
+              <p className="mt-1 text-xs">{pdfError}</p>
+              <p className="mt-2 text-xs text-rose-600">
+                {lang === 'th' ? 'กำลังใช้ตัวอ่าน PDF สำรองของเบราว์เซอร์แทน' : 'Using the browser PDF reader as a fallback.'}
+              </p>
+            </div>
+            <iframe
+              src={src}
+              title={name || 'PDF document'}
+              className="h-[420px] w-full border-0 bg-white"
+            />
+          </div>
+        ) : (
+          <div className="flex min-h-full min-w-full items-start justify-center">
+            <canvas ref={canvasRef} aria-label={name || 'PDF document'} className="bg-white shadow-lg" />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AttachmentPreview({ attachment, kind, locked }) {
+  const [previewUrl, setPreviewUrl] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl = '';
+    let previewVideo = null;
+    let previewLoadingTask = null;
+
+    const loadPreview = async () => {
+      if (attachment?.previewUrl) {
+        setPreviewUrl(attachment.previewUrl);
+        return;
+      }
+      if (!['image', 'video', 'pdf'].includes(kind)) return;
+      try {
+        const record = attachment?.fileStorageId
+          ? await getTrainingFile(attachment.fileStorageId)
+          : null;
+        if (cancelled) return;
+        if (!record?.data && attachment?.url && kind === 'image') {
+          setPreviewUrl(attachment.url);
+          return;
+        }
+        if (!record?.data && attachment?.url && kind === 'video') {
+          const external = parseTrainingExternalUrl(attachment.url);
+          if (external?.kind !== 'video') setPreviewUrl(attachment.url);
+          return;
+        }
+        if (!record?.data && !(attachment?.url && kind === 'pdf')) return;
+        if (kind === 'pdf') {
+          const pdfjsLib = await loadPdfJs();
+          if (cancelled) return;
+          previewLoadingTask = pdfjsLib.getDocument(
+            record?.data ? { data: record.data } : { url: attachment.url }
+          );
+          let previewPdf = null;
+          try {
+            previewPdf = await previewLoadingTask.promise;
+            if (cancelled) return;
+            const page = await previewPdf.getPage(1);
+            const baseViewport = page.getViewport({ scale: 1 });
+            const viewport = page.getViewport({ scale: Math.min(320 / baseViewport.width, 0.55) });
+            const canvas = document.createElement('canvas');
+            const context = canvas.getContext('2d');
+            canvas.width = viewport.width;
+            canvas.height = viewport.height;
+            await page.render({ canvasContext: context, viewport }).promise;
+            if (!cancelled) setPreviewUrl(canvas.toDataURL('image/jpeg', 0.82));
+          } finally {
+            await (previewPdf?.destroy() || previewLoadingTask?.destroy())?.catch(() => {});
+            previewLoadingTask = null;
+          }
+          return;
+        }
+        objectUrl = URL.createObjectURL(
+          new Blob([record.data], { type: record.type || attachment.mimeType })
+        );
+        if (kind === 'video') {
+          const video = document.createElement('video');
+          previewVideo = video;
+          video.muted = true;
+          video.preload = 'auto';
+          video.src = objectUrl;
+          const poster = await new Promise((resolve) => {
+            const finish = (value) => {
+              video.removeAttribute('src');
+              video.load();
+              if (previewVideo === video) previewVideo = null;
+              resolve(value);
+            };
+            video.addEventListener('error', () => finish(''), { once: true });
+            video.addEventListener('loadeddata', () => {
+              try {
+                const canvas = document.createElement('canvas');
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+                canvas.getContext('2d').drawImage(video, 0, 0);
+                finish(canvas.toDataURL('image/jpeg', 0.82));
+              } catch {
+                finish('');
+              }
+            }, { once: true });
+            video.load();
+          });
+          if (!cancelled && poster) {
+            setPreviewUrl(poster);
+            URL.revokeObjectURL(objectUrl);
+            objectUrl = '';
+          } else if (!cancelled) {
+            setPreviewUrl(objectUrl);
+          } else {
+            URL.revokeObjectURL(objectUrl);
+            objectUrl = '';
+          }
+          return;
+        }
+        if (!cancelled) setPreviewUrl(objectUrl);
+      } catch {
+        // Keep the type icon when a thumbnail cannot be generated.
+      }
+    };
+
+    setPreviewUrl('');
+    loadPreview();
+    return () => {
+      cancelled = true;
+      previewLoadingTask?.destroy().catch(() => {});
+      if (previewVideo) {
+        previewVideo.removeAttribute('src');
+        previewVideo.load();
+        previewVideo = null;
+      }
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [attachment, kind]);
+
+  return (
+    <span className="relative flex h-24 w-1/3 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-gray-200 text-2xl font-bold text-gray-500 sm:h-28">
+      {locked ? (
+        <Lock className="relative z-10 h-6 w-6" />
+      ) : previewUrl && kind === 'image' ? (
+        <img src={previewUrl} alt="" className="h-full w-full object-cover" />
+      ) : previewUrl && kind === 'video' ? (
+        previewUrl.startsWith('data:image/') ? (
+          <img src={previewUrl} alt="" className="h-full w-full object-cover" />
+        ) : (
+          <video src={previewUrl} muted preload="metadata" className="h-full w-full object-cover" />
+        )
+      ) : previewUrl && kind === 'pdf' ? (
+        <img src={previewUrl} alt="" className="h-full w-full object-cover object-top" />
+      ) : kind === 'video' ? (
+        'VDO'
+      ) : (
+        <FileText className="h-8 w-8" />
+      )}
+    </span>
+  );
+}
+
+export default function TrainingDocumentViewer({
+  chapter,
+  lang,
+  lockedVideoIds = [],
+  watchedVideoIds = [],
+  onVideoWatched,
+  studyLayout = false,
+}) {
   const attachments = useMemo(() => normalizeChapterAttachments(chapter), [chapter]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [isExpanded, setIsExpanded] = useState(false);
@@ -121,6 +439,8 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
   const pptxPreviewerRef = useRef(null);
 
   const activeAtt = attachments[activeIndex] || null;
+  const activeVideoLocked = activeAtt && lockedVideoIds.includes(activeAtt.id);
+  const activeVideoWatched = activeAtt && watchedVideoIds.includes(activeAtt.id);
 
   const parsedExternal = useMemo(
     () => (activeAtt?.url ? parseTrainingExternalUrl(activeAtt.url) : null),
@@ -335,8 +655,26 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
     }
   };
 
+  const toggleExpanded = () => setIsExpanded((current) => !current);
+
   const renderViewerBody = () => {
     if (!activeAtt) return null;
+
+    if (activeVideoLocked) {
+      return (
+        <div className="flex min-h-64 flex-col items-center justify-center gap-2 bg-gray-50 p-6 text-center">
+          <Lock className="h-7 w-7 text-gray-400" />
+          <p className="text-sm font-semibold text-gray-700">
+            {lang === 'th' ? 'วิดีโอนี้ยังดูไม่ได้' : 'This video is locked'}
+          </p>
+          <p className="max-w-md text-xs text-gray-500">
+            {lang === 'th'
+              ? 'กรุณาดูวิดีโอก่อนหน้าให้จบก่อน จึงจะเปิดวิดีโอนี้ได้'
+              : 'Finish the previous video to unlock this one.'}
+          </p>
+        </div>
+      );
+    }
 
     if (!activeAtt.fileStorageId && !activeAtt.url) {
       return (
@@ -378,6 +716,81 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
       );
     }
 
+    if (kind === 'video' && (blobUrl || activeAtt.url)) {
+      const isYouTube = parsedExternal?.kind === 'video';
+      const videoClassName = studyLayout && !isExpanded
+        ? 'w-full aspect-video max-h-[48vh] border-0 bg-black'
+        : `w-full border-0 bg-black ${isExpanded ? 'h-[calc(100vh-150px)] max-h-none' : 'h-[460px]'}`;
+      return (
+        <div className="flex flex-col">
+          {isYouTube ? (
+            <iframe
+              src={parsedExternal.embedUrl}
+              title={activeAtt.name || 'Training Video'}
+              allow="autoplay; fullscreen"
+              allowFullScreen
+              className={videoClassName}
+            />
+          ) : (
+            <video
+              src={blobUrl || activeAtt.url}
+              controls
+              playsInline
+              onEnded={() => onVideoWatched?.(activeAtt.id)}
+              className={
+                studyLayout
+                  ? `${videoClassName} object-contain`
+                  : `w-full bg-black ${isExpanded ? 'max-h-[74vh]' : 'max-h-[460px]'}`
+              }
+            >
+              {lang === 'th'
+                ? 'เบราว์เซอร์นี้ไม่รองรับการเล่นวิดีโอ'
+                : 'Your browser does not support video playback.'}
+            </video>
+          )}
+          {isYouTube && !activeVideoWatched && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-200 bg-gray-50 px-4 py-3">
+              <span className="text-[11px] text-gray-500">
+                {lang === 'th'
+                  ? 'หลังดูวิดีโอจบแล้ว ให้กดยืนยันเพื่อปลดล็อกวิดีโอถัดไป'
+                  : 'After watching, confirm to unlock the next video.'}
+              </span>
+              <button
+                type="button"
+                onClick={() => onVideoWatched?.(activeAtt.id)}
+                className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+              >
+                {lang === 'th' ? 'ดูจบแล้ว' : 'Mark as watched'}
+              </button>
+            </div>
+          )}
+          {isYouTube && activeVideoWatched && (
+            <p className="border-t border-gray-200 bg-emerald-50 px-4 py-2 text-[11px] font-medium text-emerald-700">
+              {lang === 'th' ? 'ดูวิดีโอนี้จบแล้ว' : 'Video marked as watched.'}
+            </p>
+          )}
+          {!isYouTube && activeVideoWatched && (
+            <p className="border-t border-gray-200 bg-emerald-50 px-4 py-2 text-[11px] font-medium text-emerald-700">
+              {lang === 'th' ? 'ดูวิดีโอนี้จบแล้ว' : 'Video watched.'}
+            </p>
+          )}
+        </div>
+      );
+    }
+
+    // External PDF files use the same in-app viewer as uploaded PDFs.
+    if (kind === 'pdf' && (blobUrl || parsedExternal?.embedUrl)) {
+      return (
+        <PdfDocumentViewer
+          src={blobUrl || parsedExternal.embedUrl}
+          name={activeAtt.name}
+          lang={lang}
+          isExpanded={isExpanded}
+          onToggleExpanded={toggleExpanded}
+        />
+      );
+    }
+
     // External Links & Google Workspace Embeds
     if (
       kind === 'google-doc' ||
@@ -385,7 +798,6 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
       kind === 'google-slide' ||
       kind === 'google-form' ||
       kind === 'google-drive' ||
-      kind === 'video' ||
       kind === 'link' ||
       (!activeAtt.fileStorageId && activeAtt.url)
     ) {
@@ -397,7 +809,11 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
             title={activeAtt.name || 'Training Document'}
             allow="autoplay; fullscreen"
             allowFullScreen
-            className={`w-full border-0 bg-white ${isExpanded ? 'h-[74vh]' : 'h-[460px]'}`}
+            className={
+              studyLayout && !isExpanded
+                ? 'h-[48vh] max-h-[520px] w-full border-0 bg-white'
+                : `w-full border-0 bg-white ${isExpanded ? 'h-[calc(100vh-150px)]' : 'h-[460px]'}`
+            }
           />
           {parsedExternal?.isGoogle && (
             <div className="px-4 py-2 bg-amber-50 border-t border-amber-200 text-[11px] text-amber-800 flex flex-wrap items-center justify-between gap-2">
@@ -418,17 +834,6 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
             </div>
           )}
         </div>
-      );
-    }
-
-    // Local PDF
-    if (kind === 'pdf' && blobUrl) {
-      return (
-        <iframe
-          src={blobUrl}
-          title={activeAtt.name}
-          className={`w-full border-0 bg-gray-100 ${isExpanded ? 'h-[76vh]' : 'h-[480px]'}`}
-        />
       );
     }
 
@@ -664,7 +1069,7 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
     <div
       className={
         isExpanded
-          ? 'fixed inset-4 z-[60] bg-white rounded-2xl border border-gray-300 shadow-2xl flex flex-col overflow-hidden'
+          ? `${studyLayout ? 'fixed inset-2 md:inset-y-4 md:left-1/2 md:right-4' : 'fixed inset-4'} z-[60] bg-white rounded-2xl border border-gray-300 shadow-2xl flex flex-col overflow-hidden`
           : 'rounded-xl border border-gray-200 bg-white overflow-hidden shadow-2xs'
       }
     >
@@ -680,18 +1085,26 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
             const attMeta = getKindMeta(attKind, lang);
             const AttIcon = attMeta.Icon;
             const active = idx === activeIndex;
+            const locked = lockedVideoIds.includes(att.id);
             return (
               <button
                 key={att.id || idx}
                 type="button"
                 onClick={() => setActiveIndex(idx)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer border transition ${
+                disabled={locked}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 border transition ${
                   active
                     ? 'bg-white text-gray-900 border-gray-300 shadow-2xs'
-                    : 'bg-transparent text-gray-600 border-transparent hover:bg-white/60'
+                    : locked
+                    ? 'cursor-not-allowed text-gray-400 border-transparent'
+                    : 'cursor-pointer bg-transparent text-gray-600 border-transparent hover:bg-white/60'
                 }`}
               >
-                <AttIcon className="w-3.5 h-3.5 text-[#4B89F3]" />
+                {locked ? (
+                  <Lock className="h-3.5 w-3.5 text-gray-400" />
+                ) : (
+                  <AttIcon className="w-3.5 h-3.5 text-[#4B89F3]" />
+                )}
                 <span className="max-w-[180px] truncate">{att.name}</span>
               </button>
             );
@@ -738,24 +1151,38 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
               )}
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setIsExpanded(!isExpanded)}
-            className="px-2.5 py-1 rounded-lg bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-            title={isExpanded ? 'Exit Full View' : 'Expand View'}
-          >
-            {isExpanded ? (
-              <>
-                <Minimize2 className="w-3 h-3" />
-                <span>{lang === 'th' ? 'ย่อลง' : 'Minimize'}</span>
-              </>
-            ) : (
-              <>
-                <Maximize2 className="w-3 h-3" />
-                <span>{lang === 'th' ? 'ขยายเต็มจอ' : 'Expand'}</span>
-              </>
-            )}
-          </button>
+          {kind !== 'pdf' && (
+            <button
+              type="button"
+              onClick={toggleExpanded}
+              className="px-2.5 py-1 rounded-lg bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+              title={isExpanded ? 'Exit full screen' : 'View full screen'}
+            >
+              {isExpanded ? (
+                <>
+                  <Minimize2 className="w-3 h-3" />
+                  <span>{lang === 'th' ? 'ย่อลง' : 'Minimize'}</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-3 h-3" />
+                  <span>{lang === 'th' ? 'ขยายเต็มจอ' : 'Expand'}</span>
+                </>
+              )}
+            </button>
+          )}
+          {isExpanded && (
+            <button
+              type="button"
+              onClick={toggleExpanded}
+              aria-label={lang === 'th' ? 'ปิดเต็มจอและกลับไปบทเรียน' : 'Exit full screen and return to lesson'}
+              title={lang === 'th' ? 'กลับไปบทเรียน' : 'Return to lesson'}
+              className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-gray-700 hover:bg-rose-50 hover:text-rose-700"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>{lang === 'th' ? 'กลับบทเรียน' : 'Back to lesson'}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -764,6 +1191,7 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
     </div>
   );
 
+  // In a lesson, dock expanded media in the right half of the screen.
   if (isExpanded) {
     return (
       <>
@@ -773,6 +1201,92 @@ export default function TrainingDocumentViewer({ chapter, lang }) {
         />
         {viewerContent}
       </>
+    );
+  }
+
+  if (studyLayout) {
+    return (
+      <div className="grid min-h-0 flex-1 gap-4 overflow-hidden p-4 sm:p-6 md:grid-cols-2">
+        <section className="min-h-0 overflow-y-auto rounded-xl bg-white p-4 shadow-sm sm:p-5">
+          <div className="mb-2 flex items-start justify-between gap-3">
+            <h2 className="min-w-0 text-xl font-bold text-gray-900">
+              {activeAtt?.name || chapter.title}
+            </h2>
+            {activeAtt && kind !== 'pdf' && (
+              <button
+                type="button"
+                onClick={toggleExpanded}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-gray-700 shadow-sm hover:bg-gray-50"
+                title={lang === 'th' ? 'ดูวิดีโอ/เอกสารเต็มจอ' : 'View video/document full screen'}
+                aria-label={lang === 'th' ? 'ดูวิดีโอหรือเอกสารเต็มจอ' : 'View video or document full screen'}
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+                <span>{lang === 'th' ? 'เต็มจอ' : 'Full screen'}</span>
+              </button>
+            )}
+          </div>
+          <p className="mb-5 whitespace-pre-line text-sm leading-relaxed text-gray-600">
+            {chapter.description}
+          </p>
+          {activeAtt ? (
+            <div className="overflow-hidden rounded-xl border border-gray-200 bg-white">
+              {renderViewerBody()}
+            </div>
+          ) : (
+            <div className="flex min-h-64 items-center justify-center rounded-xl border border-dashed border-gray-300 bg-gray-50 p-6 text-center text-sm text-gray-500">
+              {lang === 'th'
+                ? 'บทเรียนนี้ยังไม่มีวิดีโอหรือเอกสารแนบ'
+                : 'No videos or documents are attached to this lesson yet.'}
+            </div>
+          )}
+        </section>
+
+        <aside className="min-h-0 space-y-3 overflow-y-auto">
+          {attachments.length > 0 ? (
+            attachments.map((attachment, idx) => {
+              const attachmentKind = detectDocumentKind({
+                fileName: attachment.name,
+                mimeType: attachment.mimeType,
+                url: attachment.url,
+              });
+              const locked = lockedVideoIds.includes(attachment.id);
+              const selected = idx === activeIndex;
+              return (
+                <button
+                  key={attachment.id || idx}
+                  type="button"
+                  onClick={() => setActiveIndex(idx)}
+                  disabled={locked}
+                  className={`flex w-full items-center gap-3 rounded-xl border p-3 text-left transition ${
+                    selected
+                      ? 'border-blue-300 bg-blue-50/60'
+                      : 'border-gray-200 bg-white hover:border-gray-300'
+                  } ${locked ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+                >
+                  <AttachmentPreview
+                    attachment={attachment}
+                    kind={attachmentKind}
+                    locked={locked}
+                  />
+                  <span className="min-w-0">
+                    <span className="block truncate text-base font-bold text-gray-900">
+                      {attachment.name}
+                    </span>
+                    <span className="mt-1 line-clamp-2 block text-sm leading-snug text-gray-500">
+                      {chapter.description ||
+                        (lang === 'th' ? 'เอกสารประกอบบทเรียน' : 'Lesson material')}
+                    </span>
+                  </span>
+                </button>
+              );
+            })
+          ) : (
+            <div className="rounded-xl border border-gray-200 bg-white p-5 text-sm text-gray-500">
+              {lang === 'th' ? 'ไม่มีเอกสารประกอบ' : 'No lesson materials'}
+            </div>
+          )}
+        </aside>
+      </div>
     );
   }
 

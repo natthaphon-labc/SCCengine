@@ -26,6 +26,7 @@ import {
   Trash2,
   ShieldCheck,
   LogOut,
+  Paperclip,
   Users,
   Search,
   Filter,
@@ -40,14 +41,155 @@ import {
   Menu,
   Megaphone,
 } from 'lucide-react';
+
 import TrainingDocumentViewer from './components/TrainingDocumentViewer';
 import {
   deleteTrainingFile,
+  detectDocumentKind,
   formatFileSize,
+  getTrainingFile,
   normalizeChapterAttachments,
   parseTrainingExternalUrl,
   saveTrainingFile,
 } from './utils/trainingFileStore';
+
+const TRAINING_API_BASE_URL =
+  import.meta.env.VITE_TRAINING_API_URL || 'http://localhost:3001';
+
+async function requestTrainingApi(path, options = {}) {
+  let response;
+  try {
+    response = await fetch(`${TRAINING_API_BASE_URL}${path}`, {
+      ...options,
+      headers: {
+        'Content-Type': 'application/json',
+        ...options.headers,
+      },
+    });
+  } catch {
+    throw new Error('Attendance server is unreachable.');
+  }
+
+  const result = await response.json();
+  if (!response.ok) {
+    throw new Error(result.error || 'Attendance request failed.');
+  }
+  return result;
+}
+
+function addTrainingCompletionNotification(setNotifications, session, trainee, lang) {
+  if (session?.status !== 'completed' || session.userId !== trainee?.id) return;
+
+  const userId = trainee.id;
+  const notificationId = `notif-training-completed-${session.id}`;
+  setNotifications((current) => {
+    const withoutSample = current.filter(
+      (notification) =>
+        !(
+          notification.type === 'training_completed' &&
+          notification.isSample &&
+          notification.targetUserId === userId
+        )
+    );
+    if (withoutSample.some((notification) => notification.id === notificationId)) {
+      return withoutSample;
+    }
+
+    return [
+      {
+        id: notificationId,
+        type: 'training_completed',
+        targetUserId: userId,
+        sourceLabel: session.meetingTitle || 'Training',
+        creditedSeconds: session.creditedSeconds,
+        attendees: session.userName
+          ? [{ name: session.userName, position: trainee.position || '' }]
+          : [],
+        approvalStatus: 'pending',
+        targetRailView: 'bell',
+        time: new Date().toLocaleTimeString(lang === 'th' ? 'th-TH' : 'en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+        isRead: false,
+      },
+      ...withoutSample,
+    ];
+  });
+}
+
+function createTrainingCompletionSample(userId, lang) {
+  return {
+    id: `notin-training-completed-sample-${userId}`,
+    type: 'training_completed',
+    targetUserId: userId,
+    sourceLabel:
+      lang === 'th'
+        ? 'ตัวอย่าง: ปฐมนิเทศมาตรฐานการปฏิบัติงาน'
+        : 'Sample: Annual Operations Standards Training',
+    creditedSeconds: 3 * 60 * 60,
+    attendees:
+      lang === 'th'
+        ? [
+            { name: 'ตัวอย่างผู้เข้าอบรม 1', position: 'พนักงานปฏิบัติการ' },
+            { name: 'ตัวอย่างผู้เข้าอบรม 2', position: 'หัวหน้าทีม' },
+          ]
+        : [
+            { name: 'Sample Trainee 1', position: 'Operations Associate' },
+            { name: 'Sample Trainee 2', position: 'Team Supervisor' },
+          ],
+    approvalStatus: 'pending',
+    targetRailView: 'bell',
+    time: new Date().toLocaleTimeString(lang === 'th' ? 'th-TH' : 'en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+    }),
+    isRead: false,
+    isSample: true,
+  };
+}
+
+function formatLessonTitle(title) {
+  return String(title || '')
+    .replace(/^chapter\s*\d*\s*:\s*/i, '')
+    .trim();
+}
+
+function ensureTrainingCompletionSample(current, sample) {
+  const existingSample = current.find((notification) => notification.id === sample.id);
+  if (existingSample) {
+    return current.map((notification) =>
+      notification.id === sample.id
+        ? {
+            ...sample,
+            ...notification,
+            attendees: notification.attendees?.some(
+              (attendee) => typeof attendee === 'object' && attendee !== null
+            )
+              ? notification.attendees
+              : sample.attendees,
+            approvalStatus: notification.approvalStatus || sample.approvalStatus,
+            isSample: true,
+          }
+        : notification
+    );
+  }
+  if (
+    current.some(
+      (notification) =>
+        notification.targetUserId === sample.targetUserId &&
+        notification.type === 'training_completed'
+    )
+  ) {
+    return current;
+  }
+  return [sample, ...current];
+}
+
+function addTrainingCompletionSample(setNotifications, userId, lang) {
+  const sample = createTrainingCompletionSample(userId, lang);
+  setNotifications((current) => ensureTrainingCompletionSample(current, sample));
+}
 
 // ==================== TRANSLATIONS (DEFAULT: ENGLISH, SWITCHABLE TO THAI) ====================
 const TRANSLATIONS = {
@@ -67,9 +209,28 @@ const TRANSLATIONS = {
     logout: 'Sign Out',
     navHome: 'Announcements',
     navCamera: 'Meetings',
-    navBook: 'Caddie',
+    navBook: 'E-learning',
     navCalendar: 'Calendar',
     navBell: 'Alerts',
+    navTrainingDashboard: 'Training Dashboard',
+    managerDashboardTitle: 'Training Progress by Employee',
+    managerDashboardDesc: 'Training progress for employees assigned to your golf course.',
+    managerDashboardLearners: 'Employees in this course',
+    managerDashboardTrackedHours: 'Completed attendance hours',
+    managerDashboardLessonHours: 'Completed lesson hours',
+    managerDashboardTotalHours: 'Total training hours',
+    managerDashboardMissingLessons: 'Lessons not completed',
+    managerDashboardHoursNotSet: 'Credit hours not set',
+    managerDashboardAllComplete: 'All assigned lessons completed',
+    managerDashboardNoLessons: 'No lessons assigned',
+    managerDashboardNoUsers: 'No employees are assigned to this golf course.',
+    managerDashboardLoading: 'Loading attendance records...',
+    managerDashboardLoadError: 'Could not load attendance records.',
+    managerDashboardRetry: 'Retry',
+    chapterTrainingHours: 'Training credit hours',
+    chapterNoTrainingHours: 'Do not credit training hours',
+    chapterHasQuiz: 'Include a quiz',
+    chapterNoQuiz: 'No quiz',
     department: 'Department',
     addChannel: 'Add channel',
     editChannelTitle: 'Edit Department Channel',
@@ -85,7 +246,24 @@ const TRANSLATIONS = {
     onlineMeetingBadge: 'Online Meeting Room (Meet / Zoom)',
     announcementBadge: 'Department Training Announcements',
     createMeetingBtn: 'Create Online Meeting',
-    joinMeetingBtn: 'Join Meeting',
+    joinMeetingBtn: 'Start Tracking & Join',
+    resumeTraining: 'Resume Training',
+    returnToMeeting: 'Return to Meeting',
+    finishTraining: 'End Training',
+    requiredDurationMissing: 'Set a valid meeting duration before starting attendance tracking.',
+    attendanceServerUnavailable: 'Attendance tracking is unavailable. Your time is not being recorded.',
+    attendancePaused: 'Connection interrupted. Time is paused; reconnect within 10 minutes to continue.',
+    attendanceTrackingNotice: 'The timer records this app session; it cannot yet verify presence inside Meet or Zoom.',
+    attendanceActive: 'Attendance tracking is active.',
+    attendanceCompleted: 'Training completed. Your tracked hours have been recorded.',
+    attendanceIncomplete: 'Training ended before completion. No training hours were credited.',
+    trackedActualHours: 'Actual Tracked Hours',
+    actualSessionHistory: 'Meeting Attendance History',
+    noTrackedTrainingSessions: 'No tracked meeting sessions yet.',
+    sessionStatusActive: 'In progress',
+    sessionStatusPaused: 'Paused',
+    sessionStatusCompleted: 'Completed',
+    sessionStatusIncomplete: 'Incomplete · no credit',
     selectDate: 'Select date',
     selectTime: 'Select time',
     today: 'Today',
@@ -93,12 +271,12 @@ const TRANSLATIONS = {
     startTime: 'Start Time',
     endTime: 'End Time',
     applyTime: 'Apply Time',
-    caddieAcademyBadge: 'Caddie Training Academy',
-    caddiePageTitle: 'Caddie Training Modules & Quizzes',
+    caddieAcademyBadge: 'E-learning',
+    caddiePageTitle: 'E-learning Courses',
     caddiePageDesc:
-      'Read each chapter and complete the post-test quiz to earn a green completion checkmark.',
-    createChapterBtn: 'Create Caddie Chapter',
-    editChapterBtn: 'Edit Chapter',
+      'Choose a course card to browse its lessons and complete quizzes.',
+    createChapterBtn: 'Create Lesson',
+    editChapterBtn: 'Edit Lesson',
     studyChapterBtn: 'Study & Take Quiz',
     reviewChapterBtn: 'Review & Retake Quiz',
     completedBadge: 'Completed',
@@ -114,21 +292,35 @@ const TRANSLATIONS = {
     quizFailed: 'Score below passing threshold. Please review and try again.',
     calendarTitle: 'Training Schedule & Activity Highlights',
     calendarDesc: 'Click any date cell on the calendar to add a highlight and choose who can see it.',
-    bellTitle: 'Notifications (@Mentions)',
-    bellDesc: 'Automatic alerts when someone mentions your name or @All in a post.',
+    bellTitle: 'Notifications',
+    bellDesc: 'Alerts for mentions and training activity.',
     markAllRead: 'Mark all as read',
-    noNotifications: 'No mention notifications yet.',
+    noNotifications: 'No notifications yet.',
     profileTitle: 'My Profile',
-    profileDesc: 'Update your Employee ID, personal details, or password',
+    profileDesc: 'Review training progress and update your personal details or password',
+    trainingDashboard: 'Training Dashboard',
+    actualTrackedHours: 'Completed Tracked Hours',
+    approvedHours: 'Approved Hours',
+    pendingHours: 'Hours Pending Approval',
+    approvedSessions: 'Approved Sessions',
+    pendingApproval: 'Pending Approval',
+    completedModules: 'Completed Modules',
+    trainingHistory: 'Training History',
+    trainingRecordEmpty: 'No training attendance records yet.',
+    trainingHoursBasis: 'Meeting hours use server-recorded active time; scheduled hours remain estimates.',
+    hoursUnit: 'hrs',
+    statusApproved: 'Approved',
+    statusPending: 'Awaiting approval',
+    statusScheduled: 'Scheduled',
     fullName: 'Full Name',
     phone: 'Phone Number',
     position: 'Position',
     saveChanges: 'Save Changes',
     caddiePermBtn: 'Permissions & Editors',
-    caddiePermTitle: 'Caddie Training Access & Editor Permissions',
-    caddieVisibilityLabel: 'Departments & Users who can see Caddie Training (Book Icon)',
+    caddiePermTitle: 'E-learning Access & Editor Permissions',
+    caddieVisibilityLabel: 'Departments & users who can see E-learning',
     caddieEditorsLabel: 'Authorized Training Content Creators & Editors',
-    caddieReadOnlyNote: 'Notice: Caddies are strictly training learners and cannot edit or modify content.',
+    caddieReadOnlyNote: 'Learners can view the training content but cannot edit it.',
     channelVisLabel: 'Audience / Channel Visibility',
     visEveryone: 'Everyone (All Depts)',
     visDept: 'Specific Departments',
@@ -155,9 +347,28 @@ const TRANSLATIONS = {
     logout: 'ออกจากระบบ',
     navHome: 'ประกาศ',
     navCamera: 'ประชุม',
-    navBook: 'แคดดี้',
+    navBook: 'E-learning',
     navCalendar: 'ปฏิทิน',
     navBell: 'แจ้งเตือน',
+    navTrainingDashboard: 'สรุปผลอบรม',
+    managerDashboardTitle: 'ความคืบหน้าการอบรมรายบุคคล',
+    managerDashboardDesc: 'สรุปความคืบหน้าของพนักงานในสนามกอล์ฟเดียวกับคุณ',
+    managerDashboardLearners: 'พนักงานในสนามนี้',
+    managerDashboardTrackedHours: 'ชั่วโมงเข้าอบรมจริง',
+    managerDashboardLessonHours: 'ชั่วโมงบทเรียนที่เรียนจบ',
+    managerDashboardTotalHours: 'ชั่วโมงอบรมรวม',
+    managerDashboardMissingLessons: 'บทเรียนที่ยังไม่จบ',
+    managerDashboardHoursNotSet: 'ยังไม่ได้กำหนดชั่วโมง',
+    managerDashboardAllComplete: 'เรียนครบทุกบทที่ได้รับมอบหมาย',
+    managerDashboardNoLessons: 'ไม่มีบทเรียนที่ได้รับมอบหมาย',
+    managerDashboardNoUsers: 'ไม่พบพนักงานที่สังกัดสนามกอล์ฟนี้',
+    managerDashboardLoading: 'กำลังโหลดประวัติการเข้าอบรม...',
+    managerDashboardLoadError: 'โหลดประวัติการเข้าอบรมไม่สำเร็จ',
+    managerDashboardRetry: 'ลองอีกครั้ง',
+    chapterTrainingHours: 'ชั่วโมงอบรมของบทเรียน',
+    chapterNoTrainingHours: 'ไม่เก็บชั่วโมงอบรม',
+    chapterHasQuiz: 'มีแบบทดสอบ',
+    chapterNoQuiz: 'ไม่มีแบบทดสอบ',
     department: 'Department',
     addChannel: 'Add channel',
     editChannelTitle: 'แก้ไขชื่อห้อง / แผนก',
@@ -173,7 +384,24 @@ const TRANSLATIONS = {
     onlineMeetingBadge: 'ห้องประชุมออนไลน์ (Meet / Zoom)',
     announcementBadge: 'ประกาศการอบรมประจำแผนก',
     createMeetingBtn: 'สร้างโพสต์ประชุมออนไลน์',
-    joinMeetingBtn: 'เข้าห้องประชุม',
+    joinMeetingBtn: 'เริ่มบันทึกเวลาและเข้าประชุม',
+    resumeTraining: 'กลับเข้าอบรมต่อ',
+    returnToMeeting: 'กลับเข้าห้องประชุม',
+    finishTraining: 'จบการอบรม',
+    requiredDurationMissing: 'กรุณากำหนดเวลาเริ่มและสิ้นสุดการประชุมก่อนเริ่มจับเวลา',
+    attendanceServerUnavailable: 'ระบบบันทึกเวลาใช้งานไม่ได้ ชั่วโมงอบรมยังไม่ถูกบันทึก',
+    attendancePaused: 'การเชื่อมต่อขาดหาย ระบบหยุดนับเวลา กรุณากลับเข้ามาภายใน 10 นาที',
+    attendanceTrackingNotice: 'ระบบจับเวลาการใช้งานหน้านี้ แต่ยังยืนยันการอยู่ในห้อง Meet หรือ Zoom ไม่ได้',
+    attendanceActive: 'ระบบกำลังบันทึกเวลาอบรม',
+    attendanceCompleted: 'อบรมครบแล้ว ระบบบันทึกชั่วโมงเรียบร้อย',
+    attendanceIncomplete: 'จบการอบรมก่อนครบเวลา จึงไม่ได้รับชั่วโมงอบรม',
+    trackedActualHours: 'ชั่วโมงอบรมจริงที่บันทึก',
+    actualSessionHistory: 'ประวัติการเข้าอบรมออนไลน์',
+    noTrackedTrainingSessions: 'ยังไม่มีประวัติการจับเวลาอบรม',
+    sessionStatusActive: 'กำลังอบรม',
+    sessionStatusPaused: 'หยุดชั่วคราว',
+    sessionStatusCompleted: 'อบรมครบแล้ว',
+    sessionStatusIncomplete: 'ไม่ครบ · ไม่ได้รับชั่วโมง',
     selectDate: 'เลือกวันที่',
     selectTime: 'เลือกเวลา',
     today: 'วันนี้',
@@ -181,11 +409,11 @@ const TRANSLATIONS = {
     startTime: 'เวลาเริ่ม',
     endTime: 'เวลาสิ้นสุด',
     applyTime: 'ยืนยันเวลา',
-    caddieAcademyBadge: 'Caddie Training Academy',
-    caddiePageTitle: 'หลักสูตรอบรมและแบบทดสอบสำหรับแคดดี้',
+    caddieAcademyBadge: 'E-learning',
+    caddiePageTitle: 'หลักสูตร E-learning',
     caddiePageDesc:
-      'เปิดอ่านเนื้อหาแต่ละบทและทำแบบทดสอบท้ายบทให้ผ่านเพื่อรับสัญลักษณ์ติ๊กถูกสีเขียว',
-    createChapterBtn: 'สร้างบทเรียนแคดดี้ใหม่',
+      'เลือกการ์ดหลักสูตรเพื่อดูบทเรียนย่อยและทำแบบทดสอบ',
+    createChapterBtn: 'สร้างบทเรียน',
     editChapterBtn: 'แก้ไขบทเรียน',
     studyChapterBtn: 'เข้าเรียนและทำแบบทดสอบ',
     reviewChapterBtn: 'ทบทวนเนื้อหา / ทำแบบทดสอบ',
@@ -202,21 +430,35 @@ const TRANSLATIONS = {
     quizFailed: 'คะแนนยังไม่ถึงเกณฑ์ กรุณาทบทวนเนื้อหาและลองใหม่อีกครั้ง',
     calendarTitle: 'ปฏิทินกำหนดการและ Highlight กิจกรรม',
     calendarDesc: 'คลิกที่ช่องวันที่ในปฏิทินเพื่อเพิ่ม Highlight และเลือกผู้ที่มีสิทธิ์มองเห็นได้',
-    bellTitle: 'การแจ้งเตือนเมื่อมีการกล่าวถึงคุณ (@Mention)',
-    bellDesc: 'แจ้งเตือนอัตโนมัติเมื่อมีผู้ใช้โพสต์และแท็กหาคุณหรือ @All',
+    bellTitle: 'การแจ้งเตือน',
+    bellDesc: 'การแจ้งเตือนเมื่อมีการกล่าวถึงคุณและกิจกรรมการอบรม',
     markAllRead: 'ทำเครื่องหมายว่าอ่านแล้วทั้งหมด',
-    noNotifications: 'ยังไม่มีการแจ้งเตือนที่แท็กหาคุณในขณะนี้',
+    noNotifications: 'ยังไม่มีการแจ้งเตือนในขณะนี้',
     profileTitle: 'ข้อมูลส่วนตัว (Profile)',
-    profileDesc: 'แก้ไขเลขพนักงาน ข้อมูลส่วนตัว และรหัสผ่าน',
+    profileDesc: 'ดูความคืบหน้าการอบรมและแก้ไขข้อมูลส่วนตัวหรือรหัสผ่าน',
+    trainingDashboard: 'แดชบอร์ดการอบรม',
+    actualTrackedHours: 'ชั่วโมงอบรมจริงที่ครบแล้ว',
+    approvedHours: 'ชั่วโมงที่อนุมัติแล้ว',
+    pendingHours: 'ชั่วโมงรออนุมัติ',
+    approvedSessions: 'การอบรมที่อนุมัติแล้ว',
+    pendingApproval: 'รออนุมัติ',
+    completedModules: 'บทเรียนที่เรียนจบ',
+    trainingHistory: 'ประวัติการอบรม',
+    trainingRecordEmpty: 'ยังไม่มีประวัติการเข้าร่วมอบรม',
+    trainingHoursBasis: 'ชั่วโมงประชุมใช้เวลาที่เซิร์ฟเวอร์บันทึก ส่วนชั่วโมงตามกำหนดการเป็นเพียงค่าประมาณ',
+    hoursUnit: 'ชม.',
+    statusApproved: 'อนุมัติแล้ว',
+    statusPending: 'รออนุมัติ',
+    statusScheduled: 'กำหนดการ',
     fullName: 'ชื่อ-นามสกุล',
     phone: 'เบอร์โทรศัพท์',
     position: 'ตำแหน่ง',
     saveChanges: 'บันทึกข้อมูล',
     caddiePermBtn: 'กำหนดสิทธิ์ Training',
-    caddiePermTitle: 'กำหนดสิทธิ์การมองเห็นและผู้จัดการ Caddie Training',
-    caddieVisibilityLabel: 'แผนกหรือบุคคลที่มองเห็นหลักสูตร Caddie (Icon หนังสือ)',
+    caddiePermTitle: 'กำหนดสิทธิ์ E-learning และผู้จัดการเนื้อหา',
+    caddieVisibilityLabel: 'แผนกหรือบุคคลที่มองเห็น E-learning',
     caddieEditorsLabel: 'ผู้มีสิทธิ์สร้าง/แก้ไข/อัปเดตเนื้อหาการอบรม',
-    caddieReadOnlyNote: 'หมายเหตุ: พนักงานแคดดี้ไม่สามารถแก้ไขเนื้อหาได้ในทุกกรณี (เป็นผู้เรียนเท่านั้น)',
+    caddieReadOnlyNote: 'ผู้เรียนสามารถดูเนื้อหาได้ แต่ไม่สามารถแก้ไขเนื้อหาได้',
     channelVisLabel: 'กำหนดการมองเห็นของห้องประกาศ',
     visEveryone: 'ทุกคน (All)',
     visDept: 'เฉพาะแผนกที่เลือก',
@@ -245,6 +487,229 @@ const TIME_SLOTS = [
   '13:00', '13:30', '14:00', '14:30', '15:00', '15:30',
   '16:00', '16:30', '17:00', '17:30', '18:00', '19:00', '20:00',
 ];
+
+function getTrainingEndTimestamp(post) {
+  const date = String(post.date || '').match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  const timeRange = String(post.timeRange || '').match(
+    /^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$/
+  );
+  if (!date || !timeRange) return null;
+
+  const [, day, month, year] = date;
+  const [, , , endHour, endMinute] = timeRange;
+  const timestamp = new Date(
+    Number(year),
+    Number(month) - 1,
+    Number(day),
+    Number(endHour),
+    Number(endMinute)
+  ).getTime();
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
+function getTrainingDurationHours(post) {
+  const timeRange = String(post.timeRange || '').match(
+    /^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$/
+  );
+  if (!timeRange) return 0;
+
+  const [, startHour, startMinute, endHour, endMinute] = timeRange;
+  const start = Number(startHour) * 60 + Number(startMinute);
+  let end = Number(endHour) * 60 + Number(endMinute);
+  if (end < start) end += 24 * 60;
+  return (end - start) / 60;
+}
+
+async function compressPngLosslessly(file) {
+  const targetBytes = 1024 * 1024;
+  if (file.type !== 'image/png' || file.size <= targetBytes) return file;
+
+  const bitmap = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Could not create an image compression context.');
+    context.drawImage(bitmap, 0, 0);
+
+    const compressedBlob = await new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Could not encode the PNG image.'));
+      }, 'image/png');
+    });
+
+    return compressedBlob.size < file.size
+      ? new File([compressedBlob], file.name, { type: 'image/png', lastModified: file.lastModified })
+      : file;
+  } finally {
+    bitmap.close();
+  }
+}
+
+function PostAttachment({ attachment }) {
+  const [fileUrl, setFileUrl] = useState('');
+  const [loadError, setLoadError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl = '';
+
+    getTrainingFile(attachment.fileStorageId)
+      .then((record) => {
+        if (!active) return;
+        if (!record?.data) {
+          setLoadError('Attachment file is unavailable in this browser.');
+          return;
+        }
+        objectUrl = URL.createObjectURL(
+          new Blob([record.data], { type: attachment.mimeType || record.type || 'application/octet-stream' })
+        );
+        setFileUrl(objectUrl);
+      })
+      .catch((error) => {
+        if (active) setLoadError(error.message || 'Failed to load attachment.');
+      });
+
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [attachment.fileStorageId, attachment.mimeType]);
+
+  if (loadError) {
+    return <p className="text-xs text-rose-600">{loadError}</p>;
+  }
+  if (!fileUrl) return <p className="text-xs text-gray-400">Loading attachment...</p>;
+
+  if (attachment.mimeType?.startsWith('image/')) {
+    return (
+      <a href={fileUrl} target="_blank" rel="noreferrer" className="block">
+        <img
+          src={fileUrl}
+          alt={attachment.name}
+          className="max-h-96 max-w-full rounded-lg border border-gray-200 object-contain"
+        />
+      </a>
+    );
+  }
+
+  return (
+    <a
+      href={fileUrl}
+      download={attachment.name}
+      className="inline-flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-[#1D63ED] hover:bg-blue-50"
+    >
+      <Paperclip className="h-4 w-4 shrink-0" />
+      <span className="break-all">{attachment.name}</span>
+      <span className="shrink-0 text-gray-500">{formatFileSize(attachment.size)}</span>
+    </a>
+  );
+}
+
+function MultiSelectDropdown({ options, value = [], onChange, placeholder, lang = 'en' }) {
+  const selectedOptions = options.filter((option) => value.includes(option.value));
+
+  const toggleOption = (optionValue) => {
+    onChange(
+      value.includes(optionValue)
+        ? value.filter((selected) => selected !== optionValue)
+        : [...value, optionValue]
+    );
+  };
+
+  return (
+    <details className="relative">
+      <summary className="flex min-h-9 cursor-pointer list-none items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs text-gray-700 hover:border-[#4B89F3]">
+        <span className="truncate">
+          {selectedOptions.length
+            ? selectedOptions.map((option) => option.label).join(', ')
+            : placeholder}
+        </span>
+        <ChevronDown className="h-4 w-4 shrink-0 text-gray-400" />
+      </summary>
+      <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-52 overflow-y-auto rounded-xl border border-gray-200 bg-white p-1 shadow-xl">
+        {options.length ? (
+          options.map((option) => {
+            const selected = value.includes(option.value);
+            return (
+              <button
+                key={option.value}
+                type="button"
+                onClick={() => toggleOption(option.value)}
+                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs ${
+                  selected ? 'bg-blue-50 text-blue-800' : 'text-gray-700 hover:bg-gray-50'
+                }`}
+              >
+                <span className="min-w-0">
+                  <span className="block truncate">{option.label}</span>
+                  {option.description && (
+                    <span className="block truncate text-[10px] text-gray-400">
+                      {option.description}
+                    </span>
+                  )}
+                </span>
+                {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[#4B89F3]" />}
+              </button>
+            );
+          })
+        ) : (
+          <p className="px-3 py-2 text-xs text-gray-400">
+            {lang === 'th' ? 'ไม่มีตัวเลือก' : 'No options available'}
+          </p>
+        )}
+      </div>
+    </details>
+  );
+}
+
+function TrainingCollectionCover({ fileStorageId, title }) {
+  const [imageUrl, setImageUrl] = useState('');
+  const [loadError, setLoadError] = useState(false);
+
+  useEffect(() => {
+    if (!fileStorageId) {
+      setImageUrl('');
+      setLoadError(false);
+      return undefined;
+    }
+
+    let active = true;
+    let objectUrl = '';
+    getTrainingFile(fileStorageId)
+      .then((record) => {
+        if (!active) return;
+        if (!record?.data) {
+          setLoadError(true);
+          return;
+        }
+        objectUrl = URL.createObjectURL(
+          new Blob([record.data], { type: record.type || 'image/*' })
+        );
+        setImageUrl(objectUrl);
+        setLoadError(false);
+      })
+      .catch((error) => {
+        if (!active) return;
+        console.error('Could not load e-learning card image:', error);
+        setLoadError(true);
+      });
+
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [fileStorageId]);
+
+  return imageUrl && !loadError ? (
+    <img src={imageUrl} alt={title} className="h-full w-full object-cover" />
+  ) : (
+    <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-blue-50 to-indigo-100">
+      <ImageIcon className="h-10 w-10 text-blue-300" />
+    </div>
+  );
+}
 
 // ==================== REUSABLE CALENDAR ICON DROPDOWN PICKER ====================
 function DatePickerDropdown({ value, onChange, placeholder, lang = 'en' }) {
@@ -1082,7 +1547,7 @@ const INITIAL_CHAPTERS = [
     ],
     completedByUserIds: [],
     quizScores: {},
-    createdBy: 'Natthaphon Labchai',
+    createdBy: 'Natthaphon labia',
     createdAt: '22/11/2026',
   },
 ];
@@ -1224,6 +1689,21 @@ export default function App() {
     const s = localStorage.getItem('scc_v3_chapters');
     return s ? JSON.parse(s) : INITIAL_CHAPTERS;
   });
+  const [chapterCollections, setChapterCollections] = useState(() => {
+    const stored = localStorage.getItem('scc_v3_training_collections');
+    return stored
+      ? JSON.parse(stored)
+      : [
+          {
+            id: 'collection-default',
+            title: 'E-learning',
+            description: '',
+            imageStorageId: '',
+            visibilityType: 'all',
+            allowedUserIds: [],
+          },
+        ];
+  });
 
   const [highlights, setHighlights] = useState(() => {
     const s = localStorage.getItem('scc_v3_highlights');
@@ -1232,38 +1712,134 @@ export default function App() {
 
   const [notifications, setNotifications] = useState(() => {
     const s = localStorage.getItem('scc_v3_notifications');
-    return s ? JSON.parse(s) : [];
+    const stored = s ? JSON.parse(s) : [];
+    const userId = localStorage.getItem('scc_v3_current_user') || '';
+    if (!userId) return stored;
+    return ensureTrainingCompletionSample(
+      stored,
+      createTrainingCompletionSample(userId, localStorage.getItem('scc_v3_lang') || 'en')
+    );
   });
 
+  const [activeTrainingSession, setActiveTrainingSession] = useState(null);
+  const [trackedTrainingSessions, setTrackedTrainingSessions] = useState([]);
+  const [attendanceTrackingError, setAttendanceTrackingError] = useState('');
+  const processedApprovalRequestsRef = useRef(new Set());
+
+  useEffect(() => {
+    const checkForCompletedTraining = () => {
+      const completedPosts = posts.filter((post) => {
+        const endTimestamp = getTrainingEndTimestamp(post);
+        return (
+          post.type === 'announcement' &&
+          post.approvalStatus === 'scheduled' &&
+          endTimestamp !== null &&
+          endTimestamp <= Date.now() &&
+          !processedApprovalRequestsRef.current.has(post.id)
+        );
+      });
+
+      const newNotifications = [];
+      const requestPostIds = [];
+
+      completedPosts.forEach((post) => {
+        const department = String(post.department || '').trim().toLowerCase();
+        const course = String(post.course || 'OC').trim().toLowerCase();
+        const approvers = users.filter(
+          (user) =>
+            ['supervisor', 'manager'].includes(user.approvalLevel) &&
+            String(user.position || '').trim().toLowerCase() === department &&
+            String(user.course || 'OC').trim().toLowerCase() === course
+        );
+        if (approvers.length === 0) return;
+
+        processedApprovalRequestsRef.current.add(post.id);
+        requestPostIds.push(post.id);
+        const attendeeIds = post.attendees || [];
+
+        approvers.forEach((approver) => {
+          newNotifications.push({
+            id: `notif-training-${post.id}-${approver.id}`,
+            type: 'training_approval',
+            postId: post.id,
+            targetUserId: approver.id,
+            fromName: post.author,
+            sourceLabel: post.subject || post.content || 'Training',
+            attendees: attendeeIds
+              .map((id) => users.find((user) => user.id === id))
+              .filter(Boolean)
+              .map((user) => ({ name: user.fullName, position: user.position || '' })),
+            targetRailView: 'bell',
+            time: new Date().toLocaleTimeString(lang === 'th' ? 'th-TH' : 'en-US', {
+              hour: '2-digit',
+              minute: '2-digit',
+            }),
+            approvalStatus: 'pending',
+            isRead: false,
+          });
+        });
+      });
+
+      if (requestPostIds.length > 0) {
+        setPosts((current) =>
+          current.map((post) =>
+            requestPostIds.includes(post.id)
+              ? { ...post, approvalStatus: 'pending' }
+              : post
+          )
+        );
+        setNotifications((current) => [...newNotifications, ...current]);
+      }
+    };
+
+    checkForCompletedTraining();
+    const intervalId = window.setInterval(checkForCompletedTraining, 30000);
+    return () => window.clearInterval(intervalId);
+  }, [posts, users, lang]);
+
+  // Persist each localStorage key independently to avoid re-serializing unrelated data on every change.
   useEffect(() => {
     localStorage.setItem('scc_v3_lang', lang);
+  }, [lang]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_users', JSON.stringify(users));
+  }, [users]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_courses', JSON.stringify(courses));
+  }, [courses]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_current_user', currentUserId);
+  }, [currentUserId]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_logo', customLogo);
+  }, [customLogo]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_departments', JSON.stringify(departments));
+  }, [departments]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_caddie_settings', JSON.stringify(caddieSettings));
+  }, [caddieSettings]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_channels', JSON.stringify(channels));
+  }, [channels]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_posts', JSON.stringify(posts));
+  }, [posts]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_meetings', JSON.stringify(meetings));
+  }, [meetings]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_chapters', JSON.stringify(chapters));
+  }, [chapters]);
+  useEffect(() => {
+    localStorage.setItem('scc_v3_training_collections', JSON.stringify(chapterCollections));
+  }, [chapterCollections]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_highlights', JSON.stringify(highlights));
+  }, [highlights]);
+  useEffect(() => {
     localStorage.setItem('scc_v3_notifications', JSON.stringify(notifications));
-  }, [
-    lang,
-    users,
-    courses,
-    currentUserId,
-    customLogo,
-    departments,
-    caddieSettings,
-    channels,
-    posts,
-    meetings,
-    chapters,
-    highlights,
-    notifications,
-  ]);
+  }, [notifications]);
 
   // Route State ('#/admin' for separate Admin User Management page)
   const [routeHash, setRouteHash] = useState(() => window.location.hash || '#/');
@@ -1280,6 +1856,150 @@ export default function App() {
   };
 
   const currentUser = users.find((u) => u.id === currentUserId) || null;
+  const trainingSessionUserId = currentUser?.id;
+  const attendanceServerUnavailableMessage = t.attendanceServerUnavailable;
+  const activeTrainingSessionId = activeTrainingSession?.id;
+  const activeTrainingSessionStatus = activeTrainingSession?.status;
+
+  useEffect(() => {
+    if (!trainingSessionUserId) return undefined;
+
+    let cancelled = false;
+    const loadTrainingSessions = async () => {
+      try {
+        const [activeResult, historyResult] = await Promise.all([
+          requestTrainingApi(
+            `/api/training-sessions/active/${encodeURIComponent(trainingSessionUserId)}`
+          ),
+          requestTrainingApi(
+            `/api/training-sessions/${encodeURIComponent(trainingSessionUserId)}`
+          ),
+        ]);
+        if (cancelled) return;
+        setActiveTrainingSession(activeResult.session);
+        setTrackedTrainingSessions(historyResult.sessions);
+        setAttendanceTrackingError('');
+      } catch (error) {
+        if (cancelled) return;
+        setAttendanceTrackingError(`${attendanceServerUnavailableMessage} ${error.message}`);
+      }
+    };
+
+    loadTrainingSessions();
+    return () => {
+      cancelled = true;
+    };
+  }, [attendanceServerUnavailableMessage, trainingSessionUserId]);
+
+  const attendancePausedMessage = t.attendancePaused;
+  const attendanceCompletedMessage = t.attendanceCompleted;
+  const attendanceIncompleteMessage = t.attendanceIncomplete;
+  useEffect(() => {
+    if (
+      !activeTrainingSessionId ||
+      !trainingSessionUserId ||
+      activeTrainingSessionStatus !== 'active'
+    ) {
+      return undefined;
+    }
+
+    const sessionId = activeTrainingSessionId;
+    let disposed = false;
+    let requestInFlight = false;
+    const sendHeartbeat = async () => {
+      if (requestInFlight || disposed) return;
+      if (!navigator.onLine) {
+        setActiveTrainingSession((session) =>
+          session?.id === sessionId ? { ...session, status: 'paused' } : session
+        );
+        setAttendanceTrackingError(attendancePausedMessage);
+        return;
+      }
+
+      requestInFlight = true;
+      try {
+        const { session } = await requestTrainingApi(
+          `/api/training-sessions/${encodeURIComponent(sessionId)}/heartbeat`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ userId: trainingSessionUserId }),
+          }
+        );
+        if (disposed) return;
+        addTrainingCompletionNotification(
+          setNotifications,
+          session,
+          users.find((user) => user.id === trainingSessionUserId),
+          lang
+        );
+        setActiveTrainingSession(session);
+        setTrackedTrainingSessions((current) =>
+          [session, ...current.filter((item) => item.id !== session.id)].sort(
+            (first, second) => second.startedAt - first.startedAt
+          )
+        );
+        setAttendanceTrackingError(
+          session.status === 'completed'
+            ? attendanceCompletedMessage
+            : session.status === 'active'
+            ? ''
+            : attendanceIncompleteMessage
+        );
+      } catch (error) {
+        if (disposed) return;
+        setAttendanceTrackingError(
+          error.message.includes('resume period')
+            ? attendanceIncompleteMessage
+            : attendancePausedMessage
+        );
+        if (
+          error.message.includes('resume period') ||
+          error.message.includes('session has ended')
+        ) {
+          setActiveTrainingSession(null);
+          requestTrainingApi(
+            `/api/training-sessions/${encodeURIComponent(trainingSessionUserId)}`
+          )
+            .then(({ sessions }) => setTrackedTrainingSessions(sessions))
+            .catch((historyError) =>
+              console.error('Could not reload training session history:', historyError)
+            );
+        } else {
+          setActiveTrainingSession((session) =>
+            session?.id === sessionId ? { ...session, status: 'paused' } : session
+          );
+        }
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    const handleOnline = () => sendHeartbeat();
+    const handleOffline = () => {
+      setActiveTrainingSession((session) =>
+        session?.id === sessionId ? { ...session, status: 'paused' } : session
+      );
+      setAttendanceTrackingError(attendancePausedMessage);
+    };
+    const intervalId = window.setInterval(sendHeartbeat, 20000);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [
+    activeTrainingSessionId,
+    activeTrainingSessionStatus,
+    trainingSessionUserId,
+    users,
+    lang,
+    attendancePausedMessage,
+    attendanceCompletedMessage,
+    attendanceIncompleteMessage,
+  ]);
 
   // ==================== LOGIN FORM STATE ====================
   const [loginEmpId, setLoginEmpId] = useState('');
@@ -1287,7 +2007,11 @@ export default function App() {
   const [loginError, setLoginError] = useState('');
 
   // ==================== NAVIGATION & UI STATE ====================
-  const [railView, setRailView] = useState('home'); // 'home' | 'camera' | 'book' | 'calendar' | 'bell'
+  const [railView, setRailView] = useState('home'); // 'home' | 'book' | 'calendar' | 'bell' | 'training-dashboard'
+  const [trainingDashboardSessions, setTrainingDashboardSessions] = useState([]);
+  const [trainingDashboardLoading, setTrainingDashboardLoading] = useState(false);
+  const [trainingDashboardError, setTrainingDashboardError] = useState('');
+  const [trainingDashboardReloadKey, setTrainingDashboardReloadKey] = useState(0);
   const [activeChannel, setActiveChannel] = useState('general');
   const [profileModalOpen, setProfileModalOpen] = useState(false);
 
@@ -1346,6 +2070,10 @@ export default function App() {
   const [formDate, setFormDate] = useState('');
   const [formTime, setFormTime] = useState('');
   const [formLocation, setFormLocation] = useState('');
+  const [formAttachments, setFormAttachments] = useState([]);
+  const [postAttachmentError, setPostAttachmentError] = useState('');
+  const [postUploadBusy, setPostUploadBusy] = useState(false);
+  const postFileInputRef = useRef(null);
   const [editingPost, setEditingPost] = useState(null);
   const [replyTexts, setReplyTexts] = useState({});
   const [expandedReplies, setExpandedReplies] = useState({});
@@ -1363,8 +2091,20 @@ export default function App() {
   // Book (Caddie Chapters & Quizzes) State
   const [chapterModalOpen, setChapterModalOpen] = useState(false);
   const [editingChapter, setEditingChapter] = useState(null);
+  const [openCollectionId, setOpenCollectionId] = useState(null);
+  const [collectionModalOpen, setCollectionModalOpen] = useState(false);
+  const [editingCollection, setEditingCollection] = useState(null);
+  const [collectionTitle, setCollectionTitle] = useState('');
+  const [collectionDescription, setCollectionDescription] = useState('');
+  const [collectionImageStorageId, setCollectionImageStorageId] = useState('');
+  const [collectionImageBusy, setCollectionImageBusy] = useState(false);
+  const [collectionImageError, setCollectionImageError] = useState('');
+  const [collectionVisType, setCollectionVisType] = useState('all');
+  const [collectionAllowedIds, setCollectionAllowedIds] = useState([]);
   const [chapTitle, setChapTitle] = useState('');
   const [chapDesc, setChapDesc] = useState('');
+  const [chapTrainingHours, setChapTrainingHours] = useState('');
+  const [chapHasQuiz, setChapHasQuiz] = useState(true);
   const [chapAttachments, setChapAttachments] = useState([]);
   const [chapAttachTab, setChapAttachTab] = useState('upload'); // 'upload' | 'google'
   const [chapLinkInput, setChapLinkInput] = useState('');
@@ -1404,6 +2144,7 @@ export default function App() {
   const [uCourse, setUCourse] = useState('');
   const [uPassword, setUPassword] = useState('');
   const [uIsAdmin, setUIsAdmin] = useState(false);
+  const [uApprovalLevel, setUApprovalLevel] = useState('');
 
   // Admin User List Category, Search, Sidebar & Data Table State
   const [adminActiveMenu, setAdminActiveMenu] = useState('users'); // 'users' | 'user-form' | 'org'
@@ -1460,13 +2201,81 @@ export default function App() {
     (caddieSettings.visibleUserIds || []).includes(currentUser?.id) ||
     hasTrainingEditorAccess;
 
+  const canViewTrainingDashboard = currentUser?.approvalLevel === 'manager';
+  const managerCourseCode = String(currentUser?.course || 'OC').trim().toLowerCase();
+  const managerCourseUsers = users.filter(
+    (user) => String(user.course || 'OC').trim().toLowerCase() === managerCourseCode
+  );
+
   useEffect(() => {
     if (railView === 'book' && !canSeeCaddieTraining) {
       setRailView('home');
     }
-  }, [railView, canSeeCaddieTraining]);
+    if (railView === 'training-dashboard' && !canViewTrainingDashboard) {
+      setRailView('home');
+    }
+  }, [railView, canSeeCaddieTraining, canViewTrainingDashboard]);
 
   const canManageTraining = currentUser?.role === 'admin' || hasTrainingEditorAccess;
+  useEffect(() => {
+    if (railView !== 'training-dashboard' || !canViewTrainingDashboard) return undefined;
+
+    let cancelled = false;
+    const loadTrainingDashboardSessions = async () => {
+      setTrainingDashboardLoading(true);
+      setTrainingDashboardError('');
+      setTrainingDashboardSessions([]);
+      try {
+        const courseUsers = users.filter(
+          (user) => String(user.course || 'OC').trim().toLowerCase() === managerCourseCode
+        );
+        const histories = [];
+        for (let index = 0; index < courseUsers.length; index += 8) {
+          const batch = await Promise.all(
+            courseUsers.slice(index, index + 8).map(async (user) => {
+              const { sessions } = await requestTrainingApi(
+                `/api/training-sessions/${encodeURIComponent(user.id)}`
+              );
+              return sessions.map((session) => ({ ...session, userId: user.id }));
+            })
+          );
+          histories.push(...batch);
+          if (cancelled) return;
+        }
+        if (!cancelled) setTrainingDashboardSessions(histories.flat());
+      } catch (error) {
+        if (!cancelled) {
+          setTrainingDashboardError(
+            `${t.managerDashboardLoadError} ${error.message}`
+          );
+        }
+      } finally {
+        if (!cancelled) setTrainingDashboardLoading(false);
+      }
+    };
+
+    loadTrainingDashboardSessions();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    railView,
+    canViewTrainingDashboard,
+    managerCourseCode,
+    users,
+    trainingDashboardReloadKey,
+    t.managerDashboardLoadError,
+  ]);
+
+  const canAddChannel =
+    currentUser?.role === 'admin' ||
+    ['supervisor', 'manager'].includes(currentUser?.approvalLevel);
+  const channelDepartmentOptions = Array.from(
+    new Set([
+      ...departments,
+      ...users.map((user) => user.position).filter(Boolean),
+    ])
+  );
 
   // ==================== HELPER: LANGUAGE SWITCHER BUTTON ====================
   const LanguageToggle = () => (
@@ -1575,6 +2384,7 @@ export default function App() {
       return;
     }
     setCurrentUserId(found.id);
+    addTrainingCompletionSample(setNotifications, found.id, lang);
     setLoginError('');
     setLoginEmpId('');
     setLoginPassword('');
@@ -1665,6 +2475,7 @@ export default function App() {
                   return;
                 }
                 setCurrentUserId(found.id);
+                addTrainingCompletionSample(setNotifications, found.id, lang);
                 setLoginError('');
               }}
               className="space-y-3"
@@ -1692,7 +2503,7 @@ export default function App() {
                 {t.loginBtn}
               </button>
             </form>
-            <div className="pt-2 border-t text-center">
+            <div className="pt-2 text-center">
               <button
                 onClick={() => navigateTo('#/')}
                 className="text-xs text-[#4B89F3] hover:underline"
@@ -1731,6 +2542,7 @@ export default function App() {
       const finalPosition = autoCaddie ? 'Caddie' : uPosition.trim() || 'Staff';
       const baseRole = resolveBaseRole(uEmpId, finalPosition);
       const finalRole = uIsAdmin ? 'admin' : baseRole;
+      const finalApprovalLevel = baseRole === 'caddie' ? '' : uApprovalLevel;
 
       if (adminEditUserId) {
         setUsers(
@@ -1745,6 +2557,7 @@ export default function App() {
                   course: uCourse || 'OC',
                   password: uPassword,
                   role: u.id === 'u-1' ? 'admin' : finalRole,
+                  approvalLevel: finalApprovalLevel,
                 }
               : u
           )
@@ -1766,6 +2579,7 @@ export default function App() {
             course: uCourse || 'OC',
             password: uPassword,
             role: finalRole,
+            approvalLevel: finalApprovalLevel,
           },
         ]);
       }
@@ -1777,6 +2591,7 @@ export default function App() {
       setUCourse('');
       setUPassword('');
       setUIsAdmin(false);
+      setUApprovalLevel('');
       setShowAddDeptInput(false);
       setShowEditDeptInput(false);
       setShowAddCourseInput(false);
@@ -1793,6 +2608,7 @@ export default function App() {
       setUCourse('');
       setUPassword('');
       setUIsAdmin(false);
+      setUApprovalLevel('');
       setShowAddDeptInput(false);
       setShowEditDeptInput(false);
       setShowAddCourseInput(false);
@@ -2348,6 +3164,9 @@ export default function App() {
                                         {renderSortIcon('role')}
                                       </div>
                                     </th>
+                                    <th className="py-2.5 px-4">
+                                      {lang === 'th' ? 'ระดับอนุมัติ' : 'Approval Level'}
+                                    </th>
                                     <th className="py-2.5 px-4 hidden md:table-cell">{t.phone}</th>
                                     <th className="py-2.5 px-4">{t.passwordLabel}</th>
                                     <th className="py-2.5 px-4 text-right">Actions</th>
@@ -2397,6 +3216,21 @@ export default function App() {
                                           </span>
                                         )}
                                       </td>
+                                      <td className="py-2.5 px-4">
+                                        {u.approvalLevel ? (
+                                          <span
+                                            className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                                              u.approvalLevel === 'manager'
+                                                ? 'bg-violet-50 text-violet-700 border border-violet-200'
+                                                : 'bg-sky-50 text-sky-700 border border-sky-200'
+                                            }`}
+                                          >
+                                            {u.approvalLevel === 'manager' ? 'Manager' : 'Supervisor'}
+                                          </span>
+                                        ) : (
+                                          <span className="text-gray-400">-</span>
+                                        )}
+                                      </td>
                                       <td className="py-2.5 px-4 text-gray-500 hidden md:table-cell">
                                         {u.phone || '-'}
                                       </td>
@@ -2444,6 +3278,7 @@ export default function App() {
                                             setUCourse(u.course || '');
                                             setUPassword(u.password);
                                             setUIsAdmin(u.role === 'admin');
+                                            setUApprovalLevel(u.approvalLevel || '');
                                             setShowAddDeptInput(false);
                                             setShowEditDeptInput(false);
                                             setShowAddCourseInput(false);
@@ -2496,7 +3331,7 @@ export default function App() {
                   onSubmit={handleSaveAdminUser}
                   className="xl:col-span-2 bg-white rounded-2xl border border-gray-200 p-5 sm:p-6 shadow-2xs space-y-4 h-fit"
                 >
-                  <div className="flex items-center justify-between border-b pb-3">
+                  <div className="flex items-center justify-between pb-3">
                     <h2 className="text-sm font-bold text-gray-900 flex items-center gap-2">
                       <UserPlus className="w-4 h-4 text-[#4B89F3]" />
                       <span>
@@ -2540,6 +3375,7 @@ export default function App() {
                           setUEmpId(val);
                           if (/^\d{3}$/.test(val.trim())) {
                             setUPosition('Caddie');
+                            setUApprovalLevel('');
                           }
                         }}
                         className="w-full text-xs border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:border-[#4B89F3]"
@@ -2615,6 +3451,9 @@ export default function App() {
                           onChange={(e) => {
                             const val = e.target.value;
                             setUPosition(val);
+                            if (val.trim().toLowerCase() === 'caddie') {
+                              setUApprovalLevel('');
+                            }
                             setShowEditDeptInput(false);
                             if (
                               !adminEditUserId &&
@@ -2722,6 +3561,33 @@ export default function App() {
                     </div>
                   </div>
 
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      {lang === 'th' ? 'ระดับผู้อนุมัติการอบรม' : 'Training Approval Level'}
+                    </label>
+                    <select
+                      value={isAutoCaddie ? '' : uApprovalLevel}
+                      disabled={isAutoCaddie}
+                      onChange={(e) => setUApprovalLevel(e.target.value)}
+                      className="w-full text-xs border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:border-[#4B89F3] disabled:bg-gray-100 disabled:text-gray-400"
+                    >
+                      <option value="">
+                        {lang === 'th' ? 'ไม่มีสิทธิ์อนุมัติ' : 'No approval role'}
+                      </option>
+                      <option value="supervisor">
+                        {lang === 'th' ? 'Supervisor (หัวหน้างาน)' : 'Supervisor'}
+                      </option>
+                      <option value="manager">
+                        {lang === 'th' ? 'Manager (ผู้จัดการ)' : 'Manager'}
+                      </option>
+                    </select>
+                    <p className="mt-1 text-[11px] text-gray-500">
+                      {lang === 'th'
+                        ? 'Manager มีระดับสูงกว่า Supervisor'
+                        : 'Manager has a higher approval level than Supervisor.'}
+                    </p>
+                  </div>
+
                   {/* Admin Permission Toggle */}
                   <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5">
                     <label
@@ -2786,7 +3652,7 @@ export default function App() {
 
                 {/* Live Account Preview Card in Remaining Space */}
                 <div className="bg-white rounded-2xl border border-gray-200 p-5 shadow-2xs space-y-4 h-fit">
-                  <div className="text-xs font-bold text-gray-900 border-b pb-2.5 flex items-center justify-between">
+                  <div className="text-xs font-bold text-gray-900 pb-2.5 flex items-center justify-between">
                     <span>{lang === 'th' ? 'ตัวอย่างบัตรผู้ใช้งาน (Preview)' : 'Account Preview'}</span>
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">
                       Live
@@ -2863,7 +3729,7 @@ export default function App() {
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 max-w-5xl">
                 {/* Departments Card */}
                 <div className="bg-white rounded-2xl border border-gray-200 p-5 shadow-2xs space-y-4">
-                  <div className="flex items-center justify-between border-b pb-3">
+                  <div className="flex items-center justify-between pb-3">
                     <h2 className="text-sm font-bold text-gray-900">
                       🏢 {lang === 'th' ? 'จัดการแผนก (Departments)' : 'Manage Departments'}
                     </h2>
@@ -2956,7 +3822,7 @@ export default function App() {
 
                 {/* Golf Courses Card */}
                 <div className="bg-white rounded-2xl border border-gray-200 p-5 shadow-2xs space-y-4">
-                  <div className="flex items-center justify-between border-b pb-3">
+                  <div className="flex items-center justify-between pb-3">
                     <h2 className="text-sm font-bold text-gray-900">
                       ⛳ {lang === 'th' ? 'จัดการสนามกอล์ฟ (Golf Courses)' : 'Manage Golf Courses'}
                     </h2>
@@ -3487,20 +4353,158 @@ export default function App() {
 
   const channelPosts = posts
     .filter((p) => p.channelId === activeChannel)
+    .filter((p) => p.type !== 'meeting')
     .filter(matchesCourse);
 
-  const channelMeetings = meetings
-    .filter((m) => m.channelId === activeChannel)
-    .filter(matchesCourse);
+  const channelMeetings = [
+    ...meetings
+      .filter((meeting) => meeting.channelId === activeChannel)
+      .map((meeting) => ({ ...meeting, type: 'meeting', isLegacyMeeting: true })),
+    ...posts.filter(
+      (post) => post.type === 'meeting' && post.channelId === activeChannel
+    ),
+  ].filter(matchesCourse);
+  const channelFeedItems = [...channelPosts, ...channelMeetings].sort(
+    (first, second) => Number(second.id) - Number(first.id)
+  );
 
   const myNotifications = notifications.filter((n) => n.targetUserId === currentUser.id);
   const unreadNotifCount = myNotifications.filter((n) => !n.isRead).length;
+  const myTrainingSessions = posts
+    .filter(
+      (post) =>
+        post.type === 'announcement' &&
+        (post.attendees || []).includes(currentUser.id)
+    )
+    .sort(
+      (first, second) =>
+        (getTrainingEndTimestamp(second) || 0) - (getTrainingEndTimestamp(first) || 0)
+    );
+  const approvedTrainingSessions = myTrainingSessions.filter(
+    (post) => post.approvalStatus === 'approved'
+  );
+  const pendingTrainingSessions = myTrainingSessions.filter(
+    (post) => post.approvalStatus === 'pending'
+  );
+  const approvedTrainingHours = approvedTrainingSessions.reduce(
+    (total, post) => total + getTrainingDurationHours(post),
+    0
+  );
+  const pendingTrainingHours = pendingTrainingSessions.reduce(
+    (total, post) => total + getTrainingDurationHours(post),
+    0
+  );
+  const completedTrackedSessions = trackedTrainingSessions.filter(
+    (session) => session.status === 'completed'
+  );
+  const actualTrackedTrainingHours =
+    completedTrackedSessions.reduce(
+      (total, session) => total + session.creditedSeconds,
+      0
+    ) / 3600;
+  const completedTrainingModules = chapters.filter((chapter) =>
+    (chapter.completedByUserIds || []).includes(currentUser.id)
+  ).length;
 
-  const visibleChapters = chapters.filter((ch) => {
-    if (canManageTraining) return true;
-    if (ch.visibilityType === 'all') return true;
-    return (ch.allowedUserIds || []).includes(currentUser.id);
+  const canViewTrainingItem = (item) =>
+    canManageTraining ||
+    item.visibilityType === 'all' ||
+    (item.allowedUserIds || []).includes(currentUser.id);
+  const visibleCollections = chapterCollections.filter(canViewTrainingItem);
+  const visibleCollectionIds = new Set(visibleCollections.map((collection) => collection.id));
+  const visibleChapters = chapters.filter((chapter) => {
+    const collectionId = chapter.collectionId || 'collection-default';
+    return (
+      canViewTrainingItem(chapter) &&
+      (canManageTraining || visibleCollectionIds.has(collectionId))
+    );
   });
+  const activeCollection =
+    visibleCollections.find((collection) => collection.id === openCollectionId) || null;
+  const activeCollectionChapters = activeCollection
+    ? visibleChapters.filter(
+        (chapter) =>
+          (chapter.collectionId || 'collection-default') === activeCollection.id
+      ).sort(
+        (first, second) =>
+          (Number(first.chapterNumber) || 0) - (Number(second.chapterNumber) || 0)
+      )
+    : [];
+  const managerDashboardRows = managerCourseUsers.map((user) => {
+    const canUserViewTrainingItem = (item) =>
+      item.visibilityType === 'all' ||
+      (item.allowedUserIds || []).includes(user.id);
+    const userCollectionIds = new Set(
+      chapterCollections.filter(canUserViewTrainingItem).map((collection) => collection.id)
+    );
+    const assignedChapters = chapters.filter(
+      (chapter) =>
+        canUserViewTrainingItem(chapter) &&
+        userCollectionIds.has(chapter.collectionId || 'collection-default')
+    );
+    const completedChapters = assignedChapters.filter((chapter) =>
+      (chapter.completedByUserIds || []).includes(user.id)
+    );
+    const completedChaptersWithUnsetHours = completedChapters.filter(
+      (chapter) => chapter.trainingHours == null
+    );
+    const missingChapters = assignedChapters.filter(
+      (chapter) => !(chapter.completedByUserIds || []).includes(user.id)
+    );
+    const lessonHours = completedChapters.reduce(
+      (total, chapter) => total + (Number(chapter.trainingHours) || 0),
+      0
+    );
+    const attendanceSessions = trainingDashboardSessions.filter(
+      (session) => session.userId === user.id && session.status === 'completed'
+    );
+    const attendanceHours = attendanceSessions.reduce(
+      (total, session) => total + (Number(session.creditedSeconds) || 0),
+      0
+    ) / 3600;
+
+    return {
+      user,
+      assignedChapters,
+      completedChaptersWithUnsetHours,
+      missingChapters,
+      lessonHours,
+      attendanceHours,
+      totalHours: lessonHours + attendanceHours,
+    };
+  });
+  const collectionVideoSequence = activeCollectionChapters.flatMap((chapter) =>
+    normalizeChapterAttachments(chapter)
+      .filter(
+        (attachment) =>
+          detectDocumentKind({
+            fileName: attachment.name,
+            mimeType: attachment.mimeType,
+            url: attachment.url,
+          }) === 'video'
+      )
+      .map((attachment) => ({ chapter, attachment }))
+  );
+  const currentReadingChapter = readingChapter
+    ? chapters.find((chapter) => chapter.id === readingChapter.id) || readingChapter
+    : null;
+  const watchedVideoIds =
+    currentReadingChapter?.watchedVideoIdsByUserId?.[currentUser.id] || [];
+  const lockedVideoIds = canManageTraining
+    ? []
+    : collectionVideoSequence
+        .filter(({ chapter }, index) => {
+          if (chapter.id !== readingChapter?.id) return false;
+          return collectionVideoSequence
+            .slice(0, index)
+            .some(
+              ({ chapter: previousChapter, attachment: previousAttachment }) =>
+                !(
+                  previousChapter.watchedVideoIdsByUserId?.[currentUser.id] || []
+                ).includes(previousAttachment.id)
+            );
+        })
+        .map(({ attachment }) => attachment.id);
 
   const canSeeHighlight = (hl) => {
     if (currentUser.role === 'admin' || hl.createdBy === currentUser.fullName) return true;
@@ -3533,13 +4537,78 @@ export default function App() {
   };
 
   // ==================== HANDLERS: HOME POSTS ====================
-  const handlePublishPost = (e) => {
+  const clearPostComposer = () => {
+    setComposerMode(null);
+    setFormSubject('');
+    setFormDear('@All');
+    setFormContent('');
+    setFormDate('');
+    setFormTime('');
+    setFormLocation('');
+    setFormAttachments([]);
+    setPostAttachmentError('');
+    setMeetPlatform('Google Meet');
+    setMeetLink('');
+  };
+
+  const handlePostFileSelection = async (event) => {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (files.length === 0) return;
+
+    setPostUploadBusy(true);
+    setPostAttachmentError('');
+    try {
+      const preparedFiles = await Promise.all(
+        files.map(async (file) => ({
+          id: `${file.name}-${file.size}-${file.lastModified}`,
+          file: await compressPngLosslessly(file),
+        }))
+      );
+      setFormAttachments((current) => {
+        const existingIds = new Set(current.map((item) => item.id));
+        return [...current, ...preparedFiles.filter((item) => !existingIds.has(item.id))];
+      });
+    } catch (error) {
+      setPostAttachmentError(
+        error.message || (lang === 'th' ? 'ไม่สามารถเตรียมไฟล์แนบได้' : 'Could not prepare the attachment.')
+      );
+    } finally {
+      setPostUploadBusy(false);
+    }
+  };
+
+  const handlePublishPost = async (e) => {
     e.preventDefault();
-    if (!formContent.trim() && !formSubject.trim()) return;
+    if (postUploadBusy || (!formContent.trim() && !formSubject.trim() && formAttachments.length === 0)) return;
 
     let finalDear = formDear.trim();
     if (!finalDear) finalDear = '@All';
     else if (!finalDear.startsWith('@')) finalDear = `@${finalDear}`;
+
+    setPostUploadBusy(true);
+    setPostAttachmentError('');
+    let savedAttachments;
+    try {
+      savedAttachments = await Promise.all(
+        formAttachments.map(async ({ file }) => {
+          const saved = await saveTrainingFile(file);
+          return {
+            id: saved.id,
+            name: saved.name,
+            mimeType: saved.type,
+            size: saved.size,
+            fileStorageId: saved.id,
+          };
+        })
+      );
+    } catch (error) {
+      setPostAttachmentError(
+        error.message || (lang === 'th' ? 'บันทึกไฟล์แนบไม่สำเร็จ' : 'Failed to save attachments.')
+      );
+      setPostUploadBusy(false);
+      return;
+    }
 
     const newPost = {
       id: Date.now(),
@@ -3550,12 +4619,29 @@ export default function App() {
       time: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
       type: composerMode,
       course: currentUser?.course || 'OC',
+      department: currentUser.position,
       subject: formSubject.trim(),
       dear: finalDear,
       content: formContent.trim(),
-      date: composerMode === 'announcement' ? formDate.trim() : '',
-      timeRange: composerMode === 'announcement' ? formTime.trim() : '',
+      date:
+        composerMode === 'announcement' || composerMode === 'meeting'
+          ? formDate.trim()
+          : '',
+      timeRange:
+        composerMode === 'announcement' || composerMode === 'meeting'
+          ? formTime.trim()
+          : '',
       location: composerMode === 'announcement' ? formLocation.trim() : '',
+      platform: composerMode === 'meeting' ? meetPlatform : undefined,
+      meetLink:
+        composerMode === 'meeting'
+          ? meetLink.startsWith('http')
+            ? meetLink.trim()
+            : `https://${meetLink.trim()}`
+          : undefined,
+      attendees: composerMode === 'announcement' ? [] : undefined,
+      approvalStatus: composerMode === 'announcement' ? 'scheduled' : undefined,
+      attachments: savedAttachments,
       reactions: 1,
       emojiReactions: { '👍': [currentUser.id] },
       replies: [],
@@ -3563,17 +4649,33 @@ export default function App() {
     setPosts([newPost, ...posts]);
     triggerMentionNotifications(
       `${formSubject} ${finalDear} ${formContent}`,
-      `${currentChannel?.name || 'General'}`,
+      composerMode === 'meeting'
+        ? `Online Meeting (${meetPlatform})`
+        : `${currentChannel?.name || 'General'}`,
       'home',
       newPost.course
     );
-    setComposerMode(null);
-    setFormSubject('');
-    setFormDear('@All');
-    setFormContent('');
-    setFormDate('');
-    setFormTime('');
-    setFormLocation('');
+    clearPostComposer();
+    setPostUploadBusy(false);
+  };
+
+  const handleDeletePost = async (post) => {
+    try {
+      await Promise.all(
+        (post.attachments || [])
+          .map((attachment) => attachment.fileStorageId)
+          .filter(Boolean)
+          .map(deleteTrainingFile)
+      );
+      setPosts((current) => current.filter((item) => item.id !== post.id));
+      setOpenDropdownId(null);
+    } catch (error) {
+      window.alert(
+        lang === 'th'
+          ? `ลบไฟล์แนบไม่สำเร็จ: ${error.message}`
+          : `Failed to delete post attachments: ${error.message}`
+      );
+    }
   };
 
   const handleSaveEditedPost = (e) => {
@@ -3581,6 +4683,102 @@ export default function App() {
     if (!editingPost) return;
     setPosts(posts.map((p) => (p.id === editingPost.id ? editingPost : p)));
     setEditingPost(null);
+  };
+
+  const handleToggleTrainingAttendance = (postId) => {
+    const trainingPost = posts.find((post) => post.id === postId);
+    if (!trainingPost || trainingPost.approvalStatus === 'approved') return;
+
+    const attendees = trainingPost.attendees || [];
+    const nextAttendees = attendees.includes(currentUser.id)
+      ? attendees.filter((id) => id !== currentUser.id)
+      : [...attendees, currentUser.id];
+    setPosts((current) =>
+      current.map((post) =>
+        post.id === postId ? { ...post, attendees: nextAttendees } : post
+      )
+    );
+
+    if (trainingPost.approvalStatus === 'pending') {
+      const attendeeDetails = nextAttendees
+        .map((id) => users.find((user) => user.id === id))
+        .filter(Boolean);
+      setNotifications((current) =>
+        current.map((notification) =>
+          notification.type === 'training_approval' &&
+          notification.postId === postId &&
+          notification.approvalStatus === 'pending'
+            ? {
+                ...notification,
+                attendees: attendeeDetails.map((user) => ({
+                  name: user.fullName,
+                  position: user.position || '',
+                })),
+              }
+            : notification
+        )
+      );
+    }
+  };
+
+  const handleApproveTraining = (notification) => {
+    if (notification.type === 'training_completed') {
+      if (
+        notification.targetUserId !== currentUser.id ||
+        notification.approvalStatus !== 'pending'
+      ) {
+        return;
+      }
+
+      setNotifications((current) =>
+        current.map((item) =>
+          item.id === notification.id
+            ? {
+                ...item,
+                approvalStatus: 'approved',
+                approvedBy: currentUser.fullName,
+                isRead: true,
+              }
+            : item
+        )
+      );
+      return;
+    }
+
+    const trainingPost = posts.find((post) => post.id === notification.postId);
+    if (
+      notification.targetUserId !== currentUser.id ||
+      notification.approvalStatus !== 'pending' ||
+      trainingPost?.approvalStatus !== 'pending'
+    ) {
+      return;
+    }
+
+    const approvedAt = new Date().toISOString();
+    setPosts((current) =>
+      current.map((post) =>
+        post.id === notification.postId
+          ? {
+              ...post,
+              approvalStatus: 'approved',
+              approvedBy: currentUser.fullName,
+              approvedAt,
+            }
+          : post
+      )
+    );
+    setNotifications((current) =>
+      current.map((item) =>
+        item.type === 'training_approval' && item.postId === notification.postId
+          ? {
+              ...item,
+              approvalStatus: 'approved',
+              approvedBy: currentUser.fullName,
+              isRead: true,
+            }
+          : item
+      )
+    );
   };
 
   const handleReplyPost = (e, postId) => {
@@ -3698,6 +4896,166 @@ export default function App() {
     setActiveEmojiPickerPostId(null);
   };
 
+  const updateTrackedTrainingSession = (session) => {
+    setTrackedTrainingSessions((current) =>
+      [session, ...current.filter((item) => item.id !== session.id)].sort(
+        (first, second) => second.startedAt - first.startedAt
+      )
+    );
+  };
+
+  const handleJoinMeeting = async (meet) => {
+    if (
+      activeTrainingSession &&
+      ['active', 'paused'].includes(activeTrainingSession.status)
+    ) {
+      setAttendanceTrackingError(t.activeTrainingExists);
+      return;
+    }
+    if (
+      trackedTrainingSessions.some(
+        (session) =>
+          session.meetingId === String(meet.id) && session.status === 'completed'
+      )
+    ) {
+      setAttendanceTrackingError(t.attendanceCompleted);
+      return;
+    }
+
+    const requiredSeconds = Math.round(getTrainingDurationHours(meet) * 60 * 60);
+    if (requiredSeconds <= 0) {
+      setAttendanceTrackingError(t.requiredDurationMissing);
+      return;
+    }
+
+    const meetingWindow = window.open('about:blank', '_blank');
+    if (!meetingWindow) {
+      setAttendanceTrackingError(
+        lang === 'th'
+          ? 'กรุณาอนุญาตการเปิดหน้าต่างใหม่เพื่อเข้าร่วมประชุม'
+          : 'Allow pop-ups to open the meeting in a new tab.'
+      );
+      return;
+    }
+    meetingWindow.opener = null;
+    setAttendanceTrackingError('');
+
+    try {
+      const { session } = await requestTrainingApi('/api/training-sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          meetingId: String(meet.id),
+          meetingTitle: meet.subject,
+          userId: currentUser.id,
+          userName: currentUser.fullName,
+          course: meet.course || currentUser.course || 'OC',
+          requiredSeconds,
+        }),
+      });
+      setActiveTrainingSession(session);
+      updateTrackedTrainingSession(session);
+      meetingWindow.location.replace(meet.meetLink);
+    } catch (error) {
+      meetingWindow.close();
+      setAttendanceTrackingError(`${t.attendanceServerUnavailable} ${error.message}`);
+      try {
+        const { session } = await requestTrainingApi(
+          `/api/training-sessions/active/${encodeURIComponent(currentUser.id)}`
+        );
+        if (session) setActiveTrainingSession(session);
+      } catch (recoveryError) {
+        console.error('Could not recover the active training session:', recoveryError);
+      }
+    }
+  };
+
+  const handleResumeMeeting = async (meet) => {
+    if (!activeTrainingSession || activeTrainingSession.meetingId !== String(meet.id)) return;
+    const meetingWindow = window.open('about:blank', '_blank');
+    if (!meetingWindow) {
+      setAttendanceTrackingError(
+        lang === 'th'
+          ? 'กรุณาอนุญาตการเปิดหน้าต่างใหม่เพื่อเข้าร่วมประชุม'
+          : 'Allow pop-ups to reopen the meeting in a new tab.'
+      );
+      return;
+    }
+    meetingWindow.opener = null;
+    try {
+      const { session } = await requestTrainingApi(
+        `/api/training-sessions/${encodeURIComponent(activeTrainingSession.id)}/resume`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ userId: currentUser.id }),
+        }
+      );
+      addTrainingCompletionNotification(setNotifications, session, currentUser, lang);
+      setActiveTrainingSession(session);
+      updateTrackedTrainingSession(session);
+      setAttendanceTrackingError(
+        session.status === 'completed' ? t.attendanceCompleted : ''
+      );
+      meetingWindow.location.replace(meet.meetLink);
+    } catch (error) {
+      meetingWindow.close();
+      setAttendanceTrackingError(
+        error.message.includes('resume period')
+          ? t.attendanceIncomplete
+          : `${t.attendanceServerUnavailable} ${error.message}`
+      );
+      if (error.message.includes('resume period')) {
+        setActiveTrainingSession(null);
+        try {
+          const { sessions } = await requestTrainingApi(
+            `/api/training-sessions/${encodeURIComponent(currentUser.id)}`
+          );
+          setTrackedTrainingSessions(sessions);
+        } catch (historyError) {
+          console.error('Could not reload training session history:', historyError);
+        }
+      }
+    }
+  };
+
+  const handleRejoinMeeting = (meet) => {
+    const meetingWindow = window.open(meet.meetLink, '_blank');
+    if (!meetingWindow) {
+      setAttendanceTrackingError(
+        lang === 'th'
+          ? 'กรุณาอนุญาตการเปิดหน้าต่างใหม่เพื่อเข้าร่วมประชุม'
+          : 'Allow pop-ups to reopen the meeting in a new tab.'
+      );
+    } else {
+      meetingWindow.opener = null;
+      setAttendanceTrackingError('');
+    }
+  };
+
+  const handleFinishTraining = async () => {
+    if (!activeTrainingSession) return;
+    const confirmed = window.confirm(
+      lang === 'th'
+        ? 'การจบก่อนครบเวลาจะไม่ได้รับชั่วโมงอบรม ต้องการจบตอนนี้หรือไม่?'
+        : 'Ending before the required time earns no training hours. End this session?'
+    );
+    if (!confirmed) return;
+    try {
+      const { session } = await requestTrainingApi(
+        `/api/training-sessions/${encodeURIComponent(activeTrainingSession.id)}/finish`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ userId: currentUser.id }),
+        }
+      );
+      addTrainingCompletionNotification(setNotifications, session, currentUser, lang);
+      setActiveTrainingSession(session);
+      updateTrackedTrainingSession(session);
+      setAttendanceTrackingError('');
+    } catch (error) {
+      setAttendanceTrackingError(`${t.attendanceServerUnavailable} ${error.message}`);
+    }
+  };
+
   // ==================== HANDLERS: CAMERA (ONLINE MEETINGS) ====================
   const handlePublishMeeting = (e) => {
     e.preventDefault();
@@ -3744,11 +5102,156 @@ export default function App() {
     setEditingMeeting(null);
   };
 
+  const openCreateCollection = () => {
+    setEditingCollection(null);
+    setCollectionTitle('');
+    setCollectionDescription('');
+    setCollectionImageStorageId('');
+    setCollectionImageError('');
+    setCollectionVisType('all');
+    setCollectionAllowedIds([]);
+    setCollectionModalOpen(true);
+  };
+
+  const openEditCollection = (collection) => {
+    setEditingCollection(collection);
+    setCollectionTitle(collection.title || '');
+    setCollectionDescription(collection.description || '');
+    setCollectionImageStorageId(collection.imageStorageId || '');
+    setCollectionImageError('');
+    setCollectionVisType(collection.visibilityType || 'all');
+    setCollectionAllowedIds(collection.allowedUserIds || []);
+    setCollectionModalOpen(true);
+  };
+
+  const handleUploadCollectionImage = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setCollectionImageError(
+        lang === 'th' ? 'กรุณาเลือกไฟล์รูปภาพเท่านั้น' : 'Please select an image file.'
+      );
+      return;
+    }
+
+    setCollectionImageBusy(true);
+    setCollectionImageError('');
+    try {
+      const saved = await saveTrainingFile(file);
+      setCollectionImageStorageId(saved.id);
+    } catch (error) {
+      setCollectionImageError(
+        (lang === 'th' ? 'อัปโหลดรูปภาพไม่สำเร็จ: ' : 'Image upload failed: ') +
+          (error?.message || 'Unknown error')
+      );
+    } finally {
+      setCollectionImageBusy(false);
+    }
+  };
+
+  const handleSaveCollection = (event) => {
+    event.preventDefault();
+    if (!collectionTitle.trim()) return;
+
+    if (editingCollection) {
+      if (
+        editingCollection.imageStorageId &&
+        editingCollection.imageStorageId !== collectionImageStorageId
+      ) {
+        deleteTrainingFile(editingCollection.imageStorageId).catch((error) =>
+          console.error('Could not delete the replaced e-learning card image:', error)
+        );
+      }
+      setChapterCollections((current) =>
+        current.map((collection) =>
+          collection.id === editingCollection.id
+            ? {
+                ...collection,
+                title: collectionTitle.trim(),
+                description: collectionDescription.trim(),
+                imageStorageId: collectionImageStorageId,
+                visibilityType: collectionVisType,
+                allowedUserIds:
+                  collectionVisType === 'specific' ? collectionAllowedIds : [],
+              }
+            : collection
+        )
+      );
+    } else {
+      setChapterCollections((current) => [
+        ...current,
+        {
+          id: `collection-${Date.now()}`,
+          title: collectionTitle.trim(),
+          description: collectionDescription.trim(),
+          imageStorageId: collectionImageStorageId,
+          visibilityType: collectionVisType,
+          allowedUserIds: collectionVisType === 'specific' ? collectionAllowedIds : [],
+        },
+      ]);
+      setOpenCollectionId(null);
+    }
+    setCollectionModalOpen(false);
+  };
+
+  const closeCollectionModal = () => {
+    if (
+      collectionImageStorageId &&
+      collectionImageStorageId !== editingCollection?.imageStorageId
+    ) {
+      deleteTrainingFile(collectionImageStorageId).catch((error) =>
+        console.error('Could not remove the unsaved e-learning card image:', error)
+      );
+    }
+    setCollectionModalOpen(false);
+  };
+
+  const handleDeleteCollection = (collection) => {
+    const childChapters = chapters.filter(
+      (chapter) =>
+        (chapter.collectionId || 'collection-default') === collection.id
+    );
+    const confirmed = window.confirm(
+      lang === 'th'
+        ? `ลบหมวด "${collection.title}" และบทเรียนย่อย ${childChapters.length} บทหรือไม่?`
+        : `Delete "${collection.title}" and its ${childChapters.length} lessons?`
+    );
+    if (!confirmed) return;
+
+    childChapters
+      .flatMap((chapter) => normalizeChapterAttachments(chapter))
+      .map((attachment) => attachment.fileStorageId)
+      .filter(Boolean)
+      .forEach((fileId) =>
+        deleteTrainingFile(fileId).catch((error) =>
+          console.error('Could not delete an e-learning lesson attachment:', error)
+        )
+      );
+    if (collection.imageStorageId) {
+      deleteTrainingFile(collection.imageStorageId).catch((error) =>
+        console.error('Could not delete an e-learning card image:', error)
+      );
+    }
+    setChapters((current) =>
+      current.filter(
+        (chapter) =>
+          (chapter.collectionId || 'collection-default') !== collection.id
+      )
+    );
+    setChapterCollections((current) =>
+      current.filter((item) => item.id !== collection.id)
+    );
+    if (openCollectionId === collection.id) setOpenCollectionId(null);
+  };
+
   // ==================== HANDLERS: BOOK (CADDIE CHAPTERS + QUIZ) ====================
-  const openCreateChapter = () => {
+  const openCreateChapter = (collectionId = openCollectionId) => {
     setEditingChapter(null);
-    setChapTitle(`Chapter ${chapters.length + 1}: `);
+    setChapTitle('');
     setChapDesc('');
+    setChapTrainingHours('');
+    setChapHasQuiz(true);
     setChapAttachments([]);
     setChapAttachTab('upload');
     setChapLinkInput('');
@@ -3757,6 +5260,7 @@ export default function App() {
     setChapVisType('all');
     setChapAllowedIds([]);
     setChapPassingScore(70);
+    setOpenCollectionId(collectionId);
     setChapQuestions([
       {
         id: `q-${Date.now()}`,
@@ -3770,14 +5274,19 @@ export default function App() {
 
   const openEditChapter = (ch) => {
     setEditingChapter(ch);
-    setChapTitle(ch.title);
+    setOpenCollectionId(ch.collectionId || 'collection-default');
+    setChapTitle(formatLessonTitle(ch.title));
     setChapDesc(ch.description);
+    setChapTrainingHours(
+      Number(ch.trainingHours) > 0 ? String(ch.trainingHours) : ''
+    );
+    setChapHasQuiz((ch.quizQuestions || []).length > 0);
     setChapAttachments(normalizeChapterAttachments(ch));
     setChapAttachTab('upload');
     setChapLinkInput('');
     setChapLinkTitle('');
     setChapAttachError('');
-    setChapVisType(ch.visibilityType);
+    setChapVisType(ch.visibilityType || 'all');
     setChapAllowedIds(ch.allowedUserIds || []);
     setChapPassingScore(ch.passingScore || 70);
     setChapQuestions(ch.quizQuestions ? JSON.parse(JSON.stringify(ch.quizQuestions)) : []);
@@ -3854,7 +5363,13 @@ export default function App() {
   const handleSaveChapter = (e) => {
     e.preventDefault();
     if (!chapTitle.trim()) return;
-    const validQuestions = chapQuestions.filter((q) => q.question.trim() !== '');
+    const trainingHours = chapTrainingHours === '' ? 0 : Number(chapTrainingHours);
+    if (
+      ![0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4].includes(trainingHours)
+    ) return;
+    const validQuestions = chapHasQuiz
+      ? chapQuestions.filter((q) => q.question.trim() !== '')
+      : [];
     const primaryAtt = chapAttachments[0] || null;
 
     if (editingChapter) {
@@ -3875,8 +5390,10 @@ export default function App() {
           c.id === editingChapter.id
             ? {
                 ...c,
+                collectionId: openCollectionId || c.collectionId || 'collection-default',
                 title: chapTitle.trim(),
                 description: chapDesc.trim(),
+                trainingHours,
                 fileName: primaryAtt?.name || '',
                 fileUrl: primaryAtt?.url || '',
                 attachments: chapAttachments,
@@ -3891,9 +5408,11 @@ export default function App() {
     } else {
       const newChap = {
         id: `chap-${Date.now()}`,
+        collectionId: openCollectionId || 'collection-default',
         chapterNumber: chapters.length + 1,
         title: chapTitle.trim(),
         description: chapDesc.trim(),
+        trainingHours,
         fileName: primaryAtt?.name || '',
         fileUrl: primaryAtt?.url || '',
         attachments: chapAttachments,
@@ -3916,6 +5435,14 @@ export default function App() {
     setStudyStep('lesson');
     setQuizAnswers({});
     setQuizResult(null);
+  };
+
+  const closeStudyChapter = () => {
+    setReadingChapter(null);
+    setStudyStep('lesson');
+    setQuizAnswers({});
+    setQuizResult(null);
+    setRailView('book');
   };
 
   const handleSubmitChapterQuiz = () => {
@@ -3967,6 +5494,25 @@ export default function App() {
       })
     );
     if (closeModal) setReadingChapter(null);
+  };
+
+  const handleMarkVideoWatched = (chapterId, videoId) => {
+    if (!videoId) return;
+    setChapters((current) =>
+      current.map((chapter) => {
+        if (chapter.id !== chapterId) return chapter;
+        const watchedByUser = chapter.watchedVideoIdsByUserId || {};
+        const watchedForUser = watchedByUser[currentUser.id] || [];
+        if (watchedForUser.includes(videoId)) return chapter;
+        return {
+          ...chapter,
+          watchedVideoIdsByUserId: {
+            ...watchedByUser,
+            [currentUser.id]: [...watchedForUser, videoId],
+          },
+        };
+      })
+    );
   };
 
   const handleExportQuizResults = async (chapter, format) => {
@@ -4087,9 +5633,18 @@ export default function App() {
         <aside className="order-2 md:order-1 w-full md:w-[74px] h-16 md:h-auto bg-white md:bg-[#F7F8FA] border-t md:border-t-0 md:border-r border-gray-200/80 flex md:flex-col items-center justify-around md:justify-start py-1 md:py-5 gap-1 md:gap-4 shrink-0 select-none z-20">
           {[
             { id: 'home', icon: Megaphone, color: 'text-[#4B89F3]', label: t.navHome },
-            { id: 'camera', icon: Video, color: 'text-emerald-600', label: t.navCamera },
             ...(canSeeCaddieTraining
               ? [{ id: 'book', icon: BookOpen, color: 'text-rose-500', label: t.navBook }]
+              : []),
+            ...(canViewTrainingDashboard
+              ? [
+                  {
+                    id: 'training-dashboard',
+                    icon: Users,
+                    color: 'text-emerald-600',
+                    label: t.navTrainingDashboard,
+                  },
+                ]
               : []),
             { id: 'calendar', icon: CalendarIcon, color: 'text-indigo-500', label: t.navCalendar },
             {
@@ -4105,7 +5660,12 @@ export default function App() {
             return (
               <button
                 key={item.id}
-                onClick={() => setRailView(item.id)}
+                onClick={() => {
+                  if (item.id === 'bell') {
+                    addTrainingCompletionSample(setNotifications, currentUser.id, lang);
+                  }
+                  setRailView(item.id);
+                }}
                 className={`w-14 md:w-12 h-12 rounded-2xl flex flex-col items-center justify-center relative transition cursor-pointer ${
                   active
                     ? 'bg-blue-50/80 md:bg-white shadow-xs border border-gray-200/80'
@@ -4128,7 +5688,7 @@ export default function App() {
         </aside>
 
         {/* ==================== VIEW 1 & 2: HOME & CAMERA ==================== */}
-        {(railView === 'home' || railView === 'camera') && (
+        {railView === 'home' && (
           <div className="order-1 md:order-2 flex-1 flex flex-col md:flex-row overflow-hidden">
             {/* Department Sidebar with 3-Dot Edit/Delete Menu on each button */}
             <aside className="w-full md:w-[250px] bg-[#F7F8FA] px-4 py-3 md:py-6 flex flex-col shrink-0 border-b md:border-b-0 border-gray-200/60">
@@ -4136,12 +5696,14 @@ export default function App() {
                 <h2 className="text-sm md:text-[17px] font-bold text-gray-900">
                   {t.department}
                 </h2>
-                <button
-                  onClick={() => setAddChannelOpen(true)}
-                  className="md:hidden bg-[#4B89F3] text-white text-[11px] font-medium px-2.5 py-1 rounded-lg flex items-center gap-1 cursor-pointer"
-                >
-                  <Plus className="w-3 h-3" /> {t.addChannel}
-                </button>
+                {canAddChannel && (
+                  <button
+                    onClick={() => setAddChannelOpen(true)}
+                    className="md:hidden bg-[#4B89F3] text-white text-[11px] font-medium px-2.5 py-1 rounded-lg flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> {t.addChannel}
+                  </button>
+                )}
               </div>
 
               <div className="flex md:flex-col gap-2 md:space-y-3 overflow-x-auto md:overflow-visible pb-1 md:pb-0">
@@ -4235,14 +5797,16 @@ export default function App() {
                 })}
               </div>
 
-              <div className="hidden md:flex mt-4 justify-end">
-                <button
-                  onClick={() => setAddChannelOpen(true)}
-                  className="bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-medium px-3.5 py-2 rounded-lg shadow-xs flex items-center gap-1 transition cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" /> {t.addChannel}
-                </button>
-              </div>
+              {canAddChannel && (
+                <div className="hidden md:flex mt-4 justify-end">
+                  <button
+                    onClick={() => setAddChannelOpen(true)}
+                    className="bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-medium px-3.5 py-2 rounded-lg shadow-xs flex items-center gap-1 transition cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> {t.addChannel}
+                  </button>
+                </div>
+              )}
             </aside>
 
             {/* Main Rounded White Card */}
@@ -4294,6 +5858,13 @@ export default function App() {
                           >
                             {t.announcement}
                           </button>
+                          <button
+                            onClick={() => setComposerMode('meeting')}
+                            className="bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-medium px-3.5 py-1.5 rounded-lg transition cursor-pointer"
+                          >
+                            <Video className="mr-1 inline h-3.5 w-3.5" />
+                            {lang === 'th' ? 'ประชุมออนไลน์' : 'Meeting'}
+                          </button>
                         </div>
                       ) : (
                         <form
@@ -4302,11 +5873,19 @@ export default function App() {
                         >
                           <div className="flex items-center justify-between">
                             <span className="text-xs font-semibold text-[#4B89F3]">
-                              {composerMode === 'announcement'
-                                ? 'Create Training Announcement'
+                              {composerMode === 'meeting'
+                                ? lang === 'th'
+                                  ? 'สร้างโพสต์ประชุมออนไลน์'
+                                  : 'Create Meeting Post'
+                                : composerMode === 'announcement'
+                                ? lang === 'th'
+                                  ? 'สร้างประกาศการอบรม'
+                                  : 'Create Training Announcement'
+                                : lang === 'th'
+                                ? 'สร้างโพสต์ใหม่'
                                 : 'Create New Post'}
                             </span>
-                            <button type="button" onClick={() => setComposerMode(null)}>
+                            <button type="button" onClick={clearPostComposer}>
                               <X className="w-4 h-4 text-gray-400" />
                             </button>
                           </div>
@@ -4331,16 +5910,43 @@ export default function App() {
 
                           <textarea
                             rows={3}
-                            required
                             placeholder="Write details here (type @Name, @Department or @All to notify)..."
                             value={formContent}
                             onChange={(e) => setFormContent(e.target.value)}
                             className="w-full text-xs border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:border-[#4B89F3]"
                           />
 
-                          {/* Date & Time Icon Dropdown Pickers (No typing!) */}
-                          {composerMode === 'announcement' && (
+                          {composerMode === 'meeting' && (
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                              <select
+                                value={meetPlatform}
+                                onChange={(event) => setMeetPlatform(event.target.value)}
+                                className="text-xs border border-emerald-200 rounded-lg px-3 py-2 bg-white"
+                              >
+                                <option value="Google Meet">Google Meet</option>
+                                <option value="Zoom">Zoom</option>
+                                <option value="Microsoft Teams">Microsoft Teams</option>
+                              </select>
+                              <input
+                                type="url"
+                                required
+                                placeholder="https://meet.google.com/xxx-xxxx-xxx"
+                                value={meetLink}
+                                onChange={(event) => setMeetLink(event.target.value)}
+                                className="sm:col-span-2 text-xs border border-emerald-200 bg-emerald-50/30 rounded-lg px-3 py-2 focus:outline-none focus:border-emerald-500"
+                              />
+                            </div>
+                          )}
+
+                          {/* Date & Time Icon Dropdown Pickers */}
+                          {(composerMode === 'announcement' || composerMode === 'meeting') && (
+                            <div
+                              className={`grid grid-cols-1 gap-2.5 ${
+                                composerMode === 'announcement'
+                                  ? 'sm:grid-cols-3'
+                                  : 'sm:grid-cols-2'
+                              }`}
+                            >
                               <DatePickerDropdown
                                 value={formDate}
                                 onChange={setFormDate}
@@ -4353,29 +5959,115 @@ export default function App() {
                                 placeholder={t.selectTime}
                                 lang={lang}
                               />
-                              <input
-                                type="text"
-                                placeholder="Location : Meeting Room..."
-                                value={formLocation}
-                                onChange={(e) => setFormLocation(e.target.value)}
-                                className="text-xs border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:border-[#4B89F3]"
-                              />
+                              {composerMode === 'announcement' && (
+                                <input
+                                  type="text"
+                                  placeholder="Location : Meeting Room..."
+                                  value={formLocation}
+                                  onChange={(e) => setFormLocation(e.target.value)}
+                                  className="text-xs border border-gray-200 rounded-lg px-3 py-2 focus:outline-none focus:border-[#4B89F3]"
+                                />
+                              )}
                             </div>
                           )}
+                          {composerMode === 'meeting' &&
+                            (!formDate.trim() ||
+                              getTrainingDurationHours({ timeRange: formTime }) <= 0) && (
+                              <p className="text-[11px] text-amber-700">
+                                {lang === 'th'
+                                  ? 'กรุณาเลือกวันที่และช่วงเวลาที่ถูกต้อง เพื่อให้ระบบบันทึกชั่วโมงอบรมได้'
+                                  : 'Choose a date and valid time range so attendance hours can be tracked.'}
+                              </p>
+                            )}
+
+                          <div className="space-y-2">
+                            <input
+                              ref={postFileInputRef}
+                              type="file"
+                              multiple
+                              accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv"
+                              onChange={handlePostFileSelection}
+                              className="hidden"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => postFileInputRef.current?.click()}
+                              disabled={postUploadBusy}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                            >
+                              <Paperclip className="h-3.5 w-3.5" />
+                              {lang === 'th' ? 'แนบรูปภาพ / ไฟล์' : 'Attach image / file'}
+                            </button>
+                            <p className="text-[10px] text-gray-500">
+                              {lang === 'th'
+                                ? 'ระบบบีบอัด PNG แบบไม่สูญเสียรายละเอียดเมื่อทำได้ ส่วนไฟล์ชนิดอื่นจะเก็บต้นฉบับ'
+                                : 'PNG images are losslessly optimized when possible; other formats keep the original.'}
+                            </p>
+                            {formAttachments.length > 0 && (
+                              <div className="space-y-1">
+                                {formAttachments.map(({ id, file }) => (
+                                  <div
+                                    key={id}
+                                    className="flex items-center justify-between gap-2 rounded-lg bg-gray-50 px-2.5 py-1.5 text-xs"
+                                  >
+                                    <span className="flex min-w-0 items-center gap-2">
+                                      {file.type.startsWith('image/') ? (
+                                        <ImageIcon className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                                      ) : (
+                                        <Paperclip className="h-3.5 w-3.5 shrink-0 text-gray-500" />
+                                      )}
+                                      <span className="truncate">{file.name}</span>
+                                      <span className="shrink-0 text-gray-500">
+                                        {formatFileSize(file.size)}
+                                      </span>
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setFormAttachments((current) =>
+                                          current.filter((attachment) => attachment.id !== id)
+                                        )
+                                      }
+                                      className="shrink-0 rounded p-1 text-gray-400 hover:bg-rose-50 hover:text-rose-600"
+                                      aria-label={lang === 'th' ? `นำ ${file.name} ออก` : `Remove ${file.name}`}
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {postAttachmentError && (
+                              <p role="alert" className="text-xs text-rose-600">
+                                {postAttachmentError}
+                              </p>
+                            )}
+                          </div>
 
                           <div className="flex justify-end gap-2">
                             <button
                               type="button"
-                              onClick={() => setComposerMode(null)}
+                              onClick={clearPostComposer}
+                              disabled={postUploadBusy}
                               className="px-3 py-1.5 text-xs text-gray-600 border border-[#D5D5D5] hover:bg-gray-100 rounded-lg"
                             >
                               {t.cancel}
                             </button>
                             <button
                               type="submit"
-                              className="bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-medium px-4 py-1.5 rounded-lg"
+                              disabled={
+                                postUploadBusy ||
+                                (composerMode === 'meeting' &&
+                                  (!formDate.trim() ||
+                                    getTrainingDurationHours({ timeRange: formTime }) <= 0))
+                              }
+                              className="bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-medium px-4 py-1.5 rounded-lg disabled:opacity-50"
                             >
-                              {t.post}
+                              {postUploadBusy
+                                ? lang === 'th'
+                                  ? 'กำลังบันทึก...'
+                                  : 'Saving...'
+                                : t.post}
                             </button>
                           </div>
                         </form>
@@ -4493,11 +6185,48 @@ export default function App() {
                   )}
 
                   {/* ---------- FEED LIST FOR HOME ---------- */}
+                  {railView === 'home' && attendanceTrackingError && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                      {attendanceTrackingError}
+                    </div>
+                  )}
                   {railView === 'home' &&
-                    channelPosts.map((post) => {
+                    (channelMeetings.length > 0 || activeTrainingSession) && (
+                    <div className="rounded-lg border border-blue-100 bg-blue-50/60 px-3 py-2 text-[11px] text-blue-800">
+                      {t.attendanceTrackingNotice}
+                    </div>
+                  )}
+                  {railView === 'home' &&
+                    channelFeedItems.map((post) => {
                       const canManage =
                         currentUser.role === 'admin' || post.authorId === currentUser.id;
                       const isExpanded = expandedReplies[post.id] ?? true;
+                      const isMeetingPost = post.type === 'meeting';
+                      const meetingId = String(post.id);
+                      const sessionForMeeting = isMeetingPost
+                        ? trackedTrainingSessions.find(
+                            (session) => session.meetingId === meetingId
+                          )
+                        : null;
+                      const activeForMeeting =
+                        isMeetingPost &&
+                        activeTrainingSession?.meetingId === meetingId &&
+                        ['active', 'paused'].includes(activeTrainingSession.status);
+                      const activeForAnotherMeeting =
+                        isMeetingPost &&
+                        activeTrainingSession &&
+                        ['active', 'paused'].includes(activeTrainingSession.status) &&
+                        activeTrainingSession.meetingId !== meetingId;
+                      const completedForMeeting =
+                        isMeetingPost &&
+                        trackedTrainingSessions.some(
+                          (session) =>
+                            session.meetingId === meetingId &&
+                            session.status === 'completed'
+                        );
+                      const requiredSeconds = isMeetingPost
+                        ? Math.round(getTrainingDurationHours(post) * 60 * 60)
+                        : 0;
 
                       return (
                         <div
@@ -4515,6 +6244,11 @@ export default function App() {
                                     {post.author}
                                   </span>
                                   <span className="text-gray-400">{post.time}</span>
+                                  {isMeetingPost && (
+                                    <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                      {lang === 'th' ? 'ประชุมออนไลน์' : 'Meeting'}
+                                    </span>
+                                  )}
                                   {post.course && post.course !== 'ALL' ? (
                                     <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 inline-flex items-center gap-1">
                                       ⛳ {post.course}
@@ -4549,7 +6283,11 @@ export default function App() {
                                     <div className="absolute right-0 mt-1 w-36 bg-white rounded-xl border border-gray-200 shadow-xl py-1 z-30 text-xs">
                                       <button
                                         onClick={() => {
-                                          setEditingPost({ ...post });
+                                          if (post.isLegacyMeeting) {
+                                            setEditingMeeting({ ...post });
+                                          } else {
+                                            setEditingPost({ ...post });
+                                          }
                                           setOpenDropdownId(null);
                                         }}
                                         className="w-full text-left px-3.5 py-2 hover:bg-gray-50 flex items-center gap-2 text-gray-700"
@@ -4559,8 +6297,14 @@ export default function App() {
                                       </button>
                                       <button
                                         onClick={() => {
-                                          setPosts(posts.filter((p) => p.id !== post.id));
-                                          setOpenDropdownId(null);
+                                          if (post.isLegacyMeeting) {
+                                            setMeetings((current) =>
+                                              current.filter((meeting) => meeting.id !== post.id)
+                                            );
+                                            setOpenDropdownId(null);
+                                          } else {
+                                            handleDeletePost(post);
+                                          }
                                         }}
                                         className="w-full text-left px-3.5 py-2 hover:bg-rose-50 flex items-center gap-2 text-rose-600"
                                       >
@@ -4607,10 +6351,179 @@ export default function App() {
                                   <span>{post.location}</span>
                                 </div>
                               )}
+                              {isMeetingPost && (
+                                <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-3">
+                                    <div className="min-w-0 flex-1">
+                                      <div className="text-xs font-bold text-emerald-900">
+                                        {post.platform || 'Online Meeting'}
+                                      </div>
+                                      <a
+                                        href={post.meetLink}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="block truncate text-[11px] text-emerald-700 hover:underline"
+                                      >
+                                        {post.meetLink}
+                                      </a>
+                                    </div>
+                                    {activeForMeeting ? (
+                                      <div className="flex flex-wrap gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            activeTrainingSession.status === 'paused'
+                                              ? handleResumeMeeting(post)
+                                              : handleRejoinMeeting(post)
+                                          }
+                                          className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-700"
+                                        >
+                                          <Video className="h-3.5 w-3.5" />
+                                          {activeTrainingSession.status === 'paused'
+                                            ? t.resumeTraining
+                                            : t.returnToMeeting}
+                                          <ExternalLink className="h-3 w-3" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={handleFinishTraining}
+                                          className="rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                                        >
+                                          {t.finishTraining}
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          Boolean(activeForAnotherMeeting) ||
+                                          completedForMeeting ||
+                                          requiredSeconds <= 0
+                                        }
+                                        onClick={() => handleJoinMeeting(post)}
+                                        title={
+                                          requiredSeconds <= 0
+                                            ? t.requiredDurationMissing
+                                            : activeForAnotherMeeting
+                                            ? t.activeTrainingExists
+                                            : ''
+                                        }
+                                        className="flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-gray-300 disabled:text-gray-600"
+                                      >
+                                        <Video className="h-3.5 w-3.5" />
+                                        {completedForMeeting
+                                          ? t.sessionStatusCompleted
+                                          : t.joinMeetingBtn}
+                                        {!completedForMeeting && (
+                                          <ExternalLink className="h-3 w-3" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {activeForMeeting && (
+                                    <div
+                                      className={`mt-3 rounded-lg px-3 py-2 text-xs ${
+                                        activeTrainingSession.status === 'paused'
+                                          ? 'bg-amber-50 text-amber-800'
+                                          : 'bg-blue-50 text-blue-800'
+                                      }`}
+                                    >
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span>
+                                          {activeTrainingSession.status === 'paused'
+                                            ? t.attendancePaused
+                                            : t.attendanceActive}
+                                        </span>
+                                        <span className="font-semibold tabular-nums">
+                                          {(activeTrainingSession.creditedSeconds / 3600).toFixed(2)} /{' '}
+                                          {(activeTrainingSession.requiredSeconds / 3600).toFixed(2)}{' '}
+                                          {t.hoursUnit}
+                                        </span>
+                                      </div>
+                                      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/80">
+                                        <div
+                                          className="h-full rounded-full bg-blue-500 transition-all"
+                                          style={{
+                                            width: `${Math.min(
+                                              100,
+                                              (activeTrainingSession.creditedSeconds /
+                                                activeTrainingSession.requiredSeconds) *
+                                                100
+                                            )}%`,
+                                          }}
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
+                                  {sessionForMeeting?.status === 'incomplete' && (
+                                    <div className="mt-3 rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-600">
+                                      {t.attendanceIncomplete}
+                                    </div>
+                                  )}
+                                  {completedForMeeting && (
+                                    <div className="mt-3 rounded-lg bg-white px-3 py-2 text-xs font-semibold text-emerald-700">
+                                      {t.attendanceCompleted}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              {post.type === 'announcement' && post.date && (
+                                <div className="mt-3 rounded-lg bg-blue-50/70 p-3">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="text-xs font-semibold text-gray-800">
+                                      {lang === 'th' ? 'ผู้เข้าร่วมอบรม' : 'Training attendees'} (
+                                      {(post.attendees || []).length})
+                                    </div>
+                                    {post.approvalStatus === 'approved' ? (
+                                      <span className="text-[11px] font-semibold text-emerald-700">
+                                        {lang === 'th'
+                                          ? `อนุมัติแล้วโดย ${post.approvedBy || ''}`
+                                          : `Approved by ${post.approvedBy || ''}`}
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleToggleTrainingAttendance(post.id)}
+                                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition cursor-pointer ${
+                                          (post.attendees || []).includes(currentUser.id)
+                                            ? 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                                            : 'bg-[#4B89F3] text-white border-[#4B89F3] hover:bg-[#3A78E2]'
+                                        }`}
+                                      >
+                                        {(post.attendees || []).includes(currentUser.id)
+                                          ? lang === 'th'
+                                            ? 'ยกเลิกการเข้าร่วม'
+                                            : 'Cancel attendance'
+                                          : lang === 'th'
+                                          ? 'เข้าร่วมอบรม'
+                                          : "I'm attending"}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {(post.attendees || []).length > 0 && (
+                                    <p className="mt-2 text-[11px] text-gray-600">
+                                      {(post.attendees || [])
+                                        .map((id) => users.find((user) => user.id === id)?.fullName)
+                                        .filter(Boolean)
+                                        .join(', ')}
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                              {post.attachments?.length > 0 && (
+                                <div className="space-y-2 pt-2">
+                                  {post.attachments.map((attachment) => (
+                                    <PostAttachment
+                                      key={attachment.fileStorageId}
+                                      attachment={attachment}
+                                    />
+                                  ))}
+                                </div>
+                              )}
                             </div>
 
-                            {/* Emoji Reaction Bar & Picker */}
-                            <div className="mt-4 flex flex-wrap items-center gap-1.5 relative">
+                            {!post.isLegacyMeeting && (
+                              <div className="mt-4 flex flex-wrap items-center gap-1.5 relative">
                               {POST_EMOJIS.map((emoji) => {
                                 const reacts = post.emojiReactions?.[emoji] || [];
                                 const count = reacts.length;
@@ -4671,10 +6584,11 @@ export default function App() {
                                   </div>
                                 )}
                               </div>
-                            </div>
+                              </div>
+                            )}
                           </div>
 
-                          {post.replies.length > 0 && (
+                          {!post.isLegacyMeeting && post.replies.length > 0 && (
                             <div className="border-t border-gray-100 px-5 py-2.5 bg-gray-50/40 space-y-2">
                               <button
                                 onClick={() =>
@@ -4828,10 +6742,11 @@ export default function App() {
                             </div>
                           )}
 
-                          <form
-                            onSubmit={(e) => handleReplyPost(e, post.id)}
-                            className="border-t border-gray-100 px-5 py-2.5 flex items-center gap-2.5"
-                          >
+                          {!post.isLegacyMeeting && (
+                            <form
+                              onSubmit={(e) => handleReplyPost(e, post.id)}
+                              className="border-t border-gray-100 px-5 py-2.5 flex items-center gap-2.5"
+                            >
                             <div className="w-6 h-6 rounded-full bg-[#DDF2D1] text-[#2D4A22] flex items-center justify-center text-[10px] font-bold shrink-0">
                               {currentUser.fullName.charAt(0).toUpperCase()}
                             </div>
@@ -4852,16 +6767,45 @@ export default function App() {
                                 Send
                               </button>
                             )}
-                          </form>
+                            </form>
+                          )}
                         </div>
                       );
                     })}
 
                   {/* ---------- FEED LIST FOR CAMERA (ONLINE MEETINGS) ---------- */}
+                  {railView === 'camera' && attendanceTrackingError && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                      {attendanceTrackingError}
+                    </div>
+                  )}
+                  {railView === 'camera' && (
+                    <div className="rounded-lg border border-blue-100 bg-blue-50/60 px-3 py-2 text-[11px] text-blue-800">
+                      {t.attendanceTrackingNotice}
+                    </div>
+                  )}
                   {railView === 'camera' &&
                     channelMeetings.map((meet) => {
                       const canManage =
                         currentUser.role === 'admin' || meet.authorId === currentUser.id;
+                      const meetingId = String(meet.id);
+                      const sessionForMeeting = trackedTrainingSessions.find(
+                        (session) => session.meetingId === meetingId
+                      );
+                      const activeForMeeting =
+                        activeTrainingSession?.meetingId === meetingId &&
+                        ['active', 'paused'].includes(activeTrainingSession.status);
+                      const activeForAnotherMeeting =
+                        activeTrainingSession &&
+                        ['active', 'paused'].includes(activeTrainingSession.status) &&
+                        activeTrainingSession.meetingId !== meetingId;
+                      const completedForMeeting = trackedTrainingSessions.some(
+                        (session) =>
+                          session.meetingId === meetingId && session.status === 'completed'
+                      );
+                      const requiredSeconds = Math.round(
+                        getTrainingDurationHours(meet) * 60 * 60
+                      );
                       return (
                         <div
                           key={meet.id}
@@ -4954,6 +6898,52 @@ export default function App() {
                               </div>
                             )}
 
+                            {activeForMeeting && (
+                              <div
+                                className={`rounded-lg px-3 py-2 text-xs ${
+                                  activeTrainingSession.status === 'paused'
+                                    ? 'bg-amber-50 text-amber-800'
+                                    : 'bg-blue-50 text-blue-800'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span>
+                                    {activeTrainingSession.status === 'paused'
+                                      ? t.attendancePaused
+                                      : t.attendanceActive}
+                                  </span>
+                                  <span className="font-semibold tabular-nums">
+                                    {(activeTrainingSession.creditedSeconds / 3600).toFixed(2)} /{' '}
+                                    {(activeTrainingSession.requiredSeconds / 3600).toFixed(2)}{' '}
+                                    {t.hoursUnit}
+                                  </span>
+                                </div>
+                                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/80">
+                                  <div
+                                    className="h-full rounded-full bg-blue-500 transition-all"
+                                    style={{
+                                      width: `${Math.min(
+                                        100,
+                                        (activeTrainingSession.creditedSeconds /
+                                          activeTrainingSession.requiredSeconds) *
+                                          100
+                                      )}%`,
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+                            {sessionForMeeting?.status === 'incomplete' && (
+                              <div className="rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-600">
+                                {t.attendanceIncomplete}
+                              </div>
+                            )}
+                            {completedForMeeting && (
+                              <div className="rounded-lg bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700">
+                                {t.attendanceCompleted}
+                              </div>
+                            )}
+
                             <div className="mt-3 p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 flex flex-wrap items-center justify-between gap-3">
                               <div className="min-w-0 flex-1">
                                 <div className="text-xs font-bold text-emerald-900">
@@ -4963,16 +6953,62 @@ export default function App() {
                                   {meet.meetLink}
                                 </div>
                               </div>
-                              <a
-                                href={meet.meetLink}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-4 py-2 rounded-lg flex items-center gap-1.5 shrink-0 transition"
-                              >
-                                <Video className="w-3.5 h-3.5" />
-                                <span>{t.joinMeetingBtn}</span>
-                                <ExternalLink className="w-3 h-3" />
-                              </a>
+                              {activeForMeeting ? (
+                                <div className="flex flex-wrap gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      activeTrainingSession.status === 'paused'
+                                        ? handleResumeMeeting(meet)
+                                        : handleRejoinMeeting(meet)
+                                    }
+                                    className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-4 py-2 rounded-lg flex items-center gap-1.5 transition cursor-pointer"
+                                  >
+                                    <Video className="w-3.5 h-3.5" />
+                                    <span>
+                                      {activeTrainingSession.status === 'paused'
+                                        ? t.resumeTraining
+                                        : t.returnToMeeting}
+                                    </span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={handleFinishTraining}
+                                    className="bg-white hover:bg-rose-50 text-rose-700 text-xs font-semibold px-3 py-2 rounded-lg border border-rose-200 transition cursor-pointer"
+                                  >
+                                    {t.finishTraining}
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={
+                                    Boolean(activeForAnotherMeeting) ||
+                                    completedForMeeting ||
+                                    requiredSeconds <= 0
+                                  }
+                                  onClick={() => handleJoinMeeting(meet)}
+                                  className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-300 disabled:text-gray-600 text-white text-xs font-semibold px-4 py-2 rounded-lg flex items-center gap-1.5 shrink-0 transition cursor-pointer disabled:cursor-not-allowed"
+                                  title={
+                                    requiredSeconds <= 0
+                                      ? t.requiredDurationMissing
+                                      : activeForAnotherMeeting
+                                      ? t.activeTrainingExists
+                                      : ''
+                                  }
+                                >
+                                  <Video className="w-3.5 h-3.5" />
+                                  <span>
+                                    {completedForMeeting
+                                      ? t.sessionStatusCompleted
+                                      : t.joinMeetingBtn}
+                                  </span>
+                                  {!completedForMeeting && (
+                                    <ExternalLink className="w-3 h-3" />
+                                  )}
+                                </button>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -5002,16 +7038,16 @@ export default function App() {
                     </h2>
                     <p className="text-[11px] text-gray-500 mt-1">
                       {lang === 'th'
-                        ? 'อัปโหลดเอกสาร สร้างบทเรียน และแบบทดสอบ'
-                        : 'Upload materials, lessons, and quizzes.'}
+                        ? 'สร้างการ์ดหัวข้อ เพิ่มบทเรียนย่อย และจัดการแบบทดสอบ'
+                        : 'Create course cards, nested lessons, and quizzes.'}
                     </p>
                   </div>
                   <button
-                    onClick={openCreateChapter}
+                    onClick={openCreateCollection}
                     className="w-full bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-semibold px-3 py-2.5 rounded-xl flex items-center justify-center gap-2 transition cursor-pointer"
                   >
-                    <Upload className="w-4 h-4" />
-                    {lang === 'th' ? 'อัปโหลด / สร้างเนื้อหา' : 'Upload / Create Content'}
+                    <Plus className="w-4 h-4" />
+                    {lang === 'th' ? 'สร้างการ์ดหัวข้อ' : 'Create Course Card'}
                   </button>
                   {currentUser.role === 'admin' && (
                     <button
@@ -5046,7 +7082,7 @@ export default function App() {
                             className="w-full text-left p-3 rounded-xl border border-gray-200 hover:border-[#4B89F3] hover:bg-blue-50/40 transition"
                           >
                             <span className="block text-xs font-semibold text-gray-800">
-                              {chapter.title}
+                              {formatLessonTitle(chapter.title)}
                             </span>
                             <span className="block text-[11px] text-gray-500 mt-1">
                               {(chapter.completedByUserIds || []).length}{' '}
@@ -5071,35 +7107,159 @@ export default function App() {
                   <span className="text-xs font-bold bg-rose-50 text-rose-600 px-2.5 py-0.5 rounded-full">
                     {t.caddieAcademyBadge}
                   </span>
-                  <h1 className="text-lg sm:text-xl font-bold text-gray-900 mt-1.5">
-                    {t.caddiePageTitle}
-                  </h1>
-                  <p className="text-xs text-gray-500 mt-0.5">{t.caddiePageDesc}</p>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h1 className="text-lg sm:text-xl font-bold text-gray-900">
+                        {activeCollection?.title || t.caddiePageTitle}
+                      </h1>
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        {activeCollection?.description || t.caddiePageDesc}
+                      </p>
+                    </div>
+                    {activeCollection && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setOpenCollectionId(null)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50"
+                        >
+                          <ChevronLeft className="h-4 w-4" />
+                          {lang === 'th' ? 'กลับไปหน้าหมวดหมู่' : 'All courses'}
+                        </button>
+                        {canManageTraining && (
+                          <button
+                            type="button"
+                            onClick={() => openCreateChapter(activeCollection.id)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#4B89F3] px-3 py-2 text-xs font-semibold text-white hover:bg-[#3A78E2]"
+                          >
+                            <Plus className="h-4 w-4" />
+                            {lang === 'th' ? 'เพิ่มบทเรียน' : 'Add lesson'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
-                {visibleChapters.length === 0 ? (
-                  <div className="bg-white rounded-2xl border border-gray-200 p-10 text-center text-xs text-gray-400">
-                    No caddie chapters assigned to your account yet.
-                  </div>
+                {!activeCollection ? (
+                  visibleCollections.length === 0 ? (
+                    <div className="rounded-2xl border border-gray-200 bg-white p-10 text-center text-xs text-gray-400">
+                      {lang === 'th'
+                        ? 'ยังไม่มีหลักสูตรที่คุณมีสิทธิ์เข้าถึง'
+                        : 'No courses are available to your account yet.'}
+                    </div>
+                  ) : (
+                    <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                      {visibleCollections.map((collection) => {
+                        const lessonCount = visibleChapters.filter(
+                          (chapter) =>
+                            (chapter.collectionId || 'collection-default') ===
+                            collection.id
+                        ).length;
+                        return (
+                          <article
+                            key={collection.id}
+                            className="overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm transition hover:-translate-y-0.5 hover:shadow-md"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setOpenCollectionId(collection.id)}
+                              className="block w-full text-left"
+                            >
+                              <div className="h-40 overflow-hidden">
+                                <TrainingCollectionCover
+                                  fileStorageId={collection.imageStorageId}
+                                  title={collection.title}
+                                />
+                              </div>
+                              <div className="p-4">
+                                <div className="flex items-start justify-between gap-3">
+                                  <div className="min-w-0">
+                                    <h2 className="truncate text-sm font-bold text-gray-900">
+                                      {collection.title}
+                                    </h2>
+                                    <p className="mt-1 line-clamp-2 min-h-8 text-xs text-gray-500">
+                                      {collection.description ||
+                                        (lang === 'th'
+                                          ? 'ไม่มีคำอธิบาย'
+                                          : 'No description')}
+                                    </p>
+                                  </div>
+                                  <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-gray-400" />
+                                </div>
+                                <span className="mt-3 inline-flex rounded-full bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700">
+                                  {lessonCount}{' '}
+                                  {lang === 'th' ? 'บทเรียน' : 'lessons'}
+                                </span>
+                              </div>
+                            </button>
+                            {canManageTraining && (
+                              <div className="flex justify-end gap-2 border-t border-gray-100 px-4 py-2">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditCollection(collection)}
+                                  className="rounded-lg border border-gray-200 p-2 text-gray-600 hover:bg-gray-50"
+                                  aria-label={lang === 'th' ? 'แก้ไขหมวด' : 'Edit course'}
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteCollection(collection)}
+                                  className="rounded-lg border border-gray-200 p-2 text-rose-600 hover:bg-rose-50"
+                                  aria-label={lang === 'th' ? 'ลบหมวด' : 'Delete course'}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </article>
+                        );
+                      })}
+                      {canManageTraining && (
+                        <button
+                          type="button"
+                          onClick={openCreateCollection}
+                          className="flex min-h-64 flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed border-blue-200 bg-blue-50/30 p-6 text-sm font-semibold text-blue-700 hover:border-[#4B89F3] hover:bg-blue-50"
+                        >
+                          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-white shadow-sm">
+                            <Plus className="h-6 w-6" />
+                          </span>
+                          {lang === 'th' ? 'สร้างการ์ดหัวข้อใหม่' : 'Create a course card'}
+                        </button>
+                      )}
+                    </div>
+                  )
                 ) : (
-                  <div className="grid gap-4">
-                    {visibleChapters.map((chap) => {
+                  activeCollectionChapters.length === 0 ? (
+                    <div className="rounded-2xl border border-gray-200 bg-white p-10 text-center text-xs text-gray-400">
+                      {canManageTraining
+                        ? lang === 'th'
+                          ? 'ยังไม่มีบทเรียนในหมวดนี้ เพิ่มบทเรียนได้จากปุ่มด้านบน'
+                          : 'This course has no lessons yet. Add one using the button above.'
+                        : lang === 'th'
+                        ? 'ยังไม่มีบทเรียนในหมวดนี้'
+                        : 'No lessons are available in this course yet.'}
+                    </div>
+                  ) : (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {activeCollectionChapters.map((chap) => {
                       const isCompletedByMe = (chap.completedByUserIds || []).includes(currentUser.id);
                       const myScore = chap.quizScores?.[currentUser.id];
                       const questionCount = chap.quizQuestions?.length || 0;
                       const canManage = canManageTraining;
 
                       return (
-                        <div
+                        <article
                           key={chap.id}
-                          className={`bg-white rounded-2xl border p-5 transition shadow-2xs ${
+                          className={`rounded-2xl border bg-white p-4 transition shadow-2xs ${
                             isCompletedByMe
                               ? 'border-emerald-300 bg-emerald-50/15'
                               : 'border-gray-200/90'
                           }`}
                         >
-                          <div className="flex flex-wrap items-start justify-between gap-3">
-                            <div className="space-y-1.5 flex-1 min-w-[240px]">
+                          <div className="flex h-full flex-col justify-between gap-4">
+                            <div className="min-w-0 space-y-2">
                               <div className="flex flex-wrap items-center gap-2">
                                 {isCompletedByMe ? (
                                   <span className="inline-flex items-center gap-1 bg-emerald-100 text-emerald-700 text-xs font-bold px-2.5 py-0.5 rounded-full">
@@ -5127,10 +7287,10 @@ export default function App() {
                                 )}
                               </div>
 
-                              <h3 className="text-base font-bold text-gray-900 pt-1">
-                                {chap.title}
+                              <h3 className="pt-1 text-sm font-bold text-gray-900">
+                                {formatLessonTitle(chap.title)}
                               </h3>
-                              <p className="text-xs text-gray-600 leading-relaxed">
+                              <p className="line-clamp-3 text-xs leading-relaxed text-gray-600">
                                 {chap.description}
                               </p>
 
@@ -5144,7 +7304,15 @@ export default function App() {
                                         key={att.id || attIdx}
                                         className="inline-flex items-center gap-1.5 text-[11px] text-rose-700 bg-rose-50 border border-rose-200/70 px-2.5 py-0.5 rounded-lg"
                                       >
-                                        <FileText className="w-3 h-3 shrink-0" />
+                                        {detectDocumentKind({
+                                          fileName: att.name,
+                                          mimeType: att.mimeType,
+                                          url: att.url,
+                                        }) === 'video' ? (
+                                          <Video className="w-3 h-3 shrink-0" />
+                                        ) : (
+                                          <FileText className="w-3 h-3 shrink-0" />
+                                        )}
                                         <span className="max-w-[220px] truncate">{att.name}</span>
                                       </span>
                                     ))}
@@ -5153,7 +7321,7 @@ export default function App() {
                               })()}
                             </div>
 
-                            <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3">
                               <button
                                 onClick={() => openStudyChapter(chap)}
                                 className="bg-[#4B89F3] hover:bg-[#3A78E2] text-white text-xs font-semibold px-4 py-2 rounded-xl flex items-center gap-1.5 transition cursor-pointer"
@@ -5163,14 +7331,17 @@ export default function App() {
                               </button>
 
                               {canManage && (
-                                <>
+                                <div className="flex items-center gap-2">
                                   <button
                                     onClick={() => openEditChapter(chap)}
+                                    type="button"
+                                    aria-label={lang === 'th' ? 'แก้ไขบทเรียน' : 'Edit lesson'}
                                     className="p-2 rounded-xl border border-gray-200 hover:bg-gray-50 text-gray-600"
                                   >
                                     <Edit3 className="w-3.5 h-3.5" />
                                   </button>
                                   <button
+                                    type="button"
                                     onClick={() => {
                                       normalizeChapterAttachments(chap)
                                         .map((a) => a.fileStorageId)
@@ -5179,17 +7350,19 @@ export default function App() {
                                       setChapters(chapters.filter((c) => c.id !== chap.id));
                                     }}
                                     className="p-2 rounded-xl border border-gray-200 hover:bg-rose-50 text-rose-600"
+                                    aria-label={lang === 'th' ? 'ลบบทเรียน' : 'Delete lesson'}
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
-                                </>
+                                </div>
                               )}
                             </div>
                           </div>
-                        </div>
+                        </article>
                       );
                     })}
                   </div>
+                  )
                 )}
               </section>
             </div>
@@ -5324,7 +7497,170 @@ export default function App() {
           </main>
         )}
 
-        {/* ==================== VIEW 5: BELL (MENTION NOTIFICATIONS) ==================== */}
+        {railView === 'training-dashboard' && canViewTrainingDashboard && (
+          <main className="order-1 md:order-2 flex-1 p-3 sm:p-6 overflow-y-auto">
+            <div className="mx-auto max-w-7xl space-y-4">
+              <section className="rounded-2xl border border-gray-200/90 bg-white p-5 shadow-2xs">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h1 className="text-lg font-bold text-gray-900">
+                      {t.managerDashboardTitle}
+                    </h1>
+                    <p className="mt-1 text-xs text-gray-500">
+                      {t.managerDashboardDesc}
+                    </p>
+                  </div>
+                  <span className="rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-700">
+                    {currentUser.course || 'OC'}
+                  </span>
+                </div>
+                <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="rounded-xl border border-gray-100 bg-gray-50/70 p-3">
+                    <div className="text-[11px] text-gray-500">
+                      {t.managerDashboardLearners}
+                    </div>
+                    <div className="mt-1 text-xl font-bold text-gray-900">
+                      {managerCourseUsers.length}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-blue-100 bg-blue-50/50 p-3">
+                    <div className="text-[11px] text-gray-500">
+                      {t.managerDashboardTrackedHours}
+                    </div>
+                    <div className="mt-1 text-xl font-bold text-blue-700">
+                      {trainingDashboardLoading || trainingDashboardError
+                        ? '—'
+                        : managerDashboardRows
+                            .reduce((total, row) => total + row.attendanceHours, 0)
+                            .toFixed(2)}{' '}
+                      <span className="text-xs font-medium">{t.hoursUnit}</span>
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-emerald-100 bg-emerald-50/50 p-3">
+                    <div className="text-[11px] text-gray-500">
+                      {t.managerDashboardLessonHours}
+                    </div>
+                    <div className="mt-1 text-xl font-bold text-emerald-700">
+                      {managerDashboardRows
+                        .reduce((total, row) => total + row.lessonHours, 0)
+                        .toFixed(2)}{' '}
+                      <span className="text-xs font-medium">{t.hoursUnit}</span>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {trainingDashboardError && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                  <span>{trainingDashboardError}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTrainingDashboardReloadKey((current) => current + 1)
+                    }
+                    className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold hover:bg-amber-100"
+                  >
+                    {t.managerDashboardRetry}
+                  </button>
+                </div>
+              )}
+              {trainingDashboardLoading && (
+                <p className="text-xs text-gray-500">
+                  {t.managerDashboardLoading}
+                </p>
+              )}
+
+              <section className="overflow-hidden rounded-2xl border border-gray-200/90 bg-white shadow-2xs">
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[900px] text-left text-xs">
+                    <thead className="bg-gray-50 text-[11px] font-semibold text-gray-600">
+                      <tr>
+                        <th scope="col" className="px-4 py-3">
+                          {t.fullName}
+                        </th>
+                        <th scope="col" className="px-4 py-3">
+                          {t.managerDashboardTrackedHours}
+                        </th>
+                        <th scope="col" className="px-4 py-3">
+                          {t.managerDashboardLessonHours}
+                        </th>
+                        <th scope="col" className="px-4 py-3">
+                          {t.managerDashboardTotalHours}
+                        </th>
+                        <th scope="col" className="px-4 py-3">
+                          {t.managerDashboardMissingLessons}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {managerDashboardRows.map((row) => (
+                        <tr key={row.user.id} className="align-top hover:bg-gray-50/70">
+                          <td className="px-4 py-3">
+                            <div className="font-semibold text-gray-900">
+                              {row.user.fullName}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-gray-500">
+                              {row.user.empId} · {row.user.position}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3 font-medium text-blue-700">
+                            {trainingDashboardLoading || trainingDashboardError
+                              ? '—'
+                              : `${row.attendanceHours.toFixed(2)} ${t.hoursUnit}`}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3 font-medium text-emerald-700">
+                            {row.lessonHours.toFixed(2)} {t.hoursUnit}
+                            {row.completedChaptersWithUnsetHours.length > 0 && (
+                              <div className="mt-1 whitespace-normal text-[10px] font-normal text-amber-700">
+                                {t.managerDashboardHoursNotSet}:{' '}
+                                {row.completedChaptersWithUnsetHours
+                                  .map((chapter) => formatLessonTitle(chapter.title))
+                                  .join(', ')}
+                              </div>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3 font-bold text-gray-900">
+                            {trainingDashboardLoading || trainingDashboardError
+                              ? '—'
+                              : `${row.totalHours.toFixed(2)} ${t.hoursUnit}`}
+                          </td>
+                          <td className="max-w-md px-4 py-3">
+                            {row.assignedChapters.length === 0 ? (
+                              <span className="text-gray-500">
+                                {t.managerDashboardNoLessons}
+                              </span>
+                            ) : row.missingChapters.length === 0 ? (
+                              <span className="font-medium text-emerald-700">
+                                {t.managerDashboardAllComplete}
+                              </span>
+                            ) : (
+                              <ul className="list-inside list-disc space-y-1 text-amber-800">
+                                {row.missingChapters.map((chapter) => (
+                                  <li key={chapter.id}>
+                                    {formatLessonTitle(chapter.title)}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                      {managerDashboardRows.length === 0 && (
+                        <tr>
+                          <td colSpan="5" className="px-4 py-10 text-center text-gray-400">
+                            {t.managerDashboardNoUsers}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          </main>
+        )}
+
+        {/* ==================== VIEW 5: NOTIFICATIONS ==================== */}
         {railView === 'bell' && (
           <main className="order-1 md:order-2 flex-1 p-3 sm:p-6 overflow-y-auto">
             <div className="max-w-3xl mx-auto bg-white rounded-2xl border border-gray-200/90 shadow-2xs overflow-hidden">
@@ -5362,22 +7698,141 @@ export default function App() {
                             item.id === n.id ? { ...item, isRead: true } : item
                           )
                         );
-                        setRailView(n.targetRailView || 'home');
+                        setRailView(
+                          n.targetRailView === 'camera' ? 'home' : n.targetRailView || 'home'
+                        );
                       }}
                       className={`p-4 flex items-start justify-between gap-3 cursor-pointer transition ${
                         n.isRead ? 'bg-white hover:bg-gray-50' : 'bg-blue-50/50 hover:bg-blue-50'
                       }`}
                     >
                       <div className="flex items-start gap-3">
-                        <div className="w-8 h-8 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center shrink-0 mt-0.5">
-                          <AtSign className="w-4 h-4" />
+                        <div
+                          className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
+                            n.type === 'training_completed'
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-amber-100 text-amber-700'
+                          }`}
+                        >
+                          {n.type === 'training_approval' || n.type === 'training_completed' ? (
+                            <CheckCircle2 className="w-4 h-4" />
+                          ) : (
+                            <AtSign className="w-4 h-4" />
+                          )}
                         </div>
                         <div>
-                          <div className="text-xs text-gray-900">
-                            <span className="font-bold">{n.fromName}</span> mentioned you in{' '}
-                            <span className="font-semibold text-[#4B89F3]">{n.sourceLabel}</span>
-                          </div>
-                          <p className="text-xs text-gray-600 mt-1">"{n.snippet}"</p>
+                          {n.type === 'training_completed' || n.type === 'training_approval' ? (
+                            <div className="text-xs text-gray-900">
+                              {n.isSample && (
+                                <span className="block mb-1 text-[10px] font-semibold uppercase tracking-wide text-amber-700">
+                                  {lang === 'th' ? 'ตัวอย่างการแจ้งเตือน' : 'Sample notification'}
+                                </span>
+                              )}
+                              <div>
+                                <span className="font-bold">{n.sourceLabel}</span>{' '}
+                                {n.type === 'training_completed'
+                                  ? lang === 'th'
+                                    ? 'อบรมเสร็จสิ้นแล้ว บันทึกเวลาอบรม '
+                                    : 'training completed. Credited training time: '
+                                  : lang === 'th'
+                                  ? 'สิ้นสุดแล้ว กรุณาตรวจสอบรายชื่อผู้เข้าร่วมและอนุมัติ'
+                                  : 'has ended. Review the attendees and approve the training.'}
+                                {n.type === 'training_completed' && (
+                                  <span className="font-semibold text-emerald-700">
+                                    {((n.creditedSeconds || 0) / 3600).toFixed(2)}{' '}
+                                    {lang === 'th' ? 'ชั่วโมง' : 'hours'}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-2">
+                                <div className="mb-1 font-semibold text-gray-600">
+                                  {lang === 'th' ? 'รายชื่อผู้เข้าอบรม' : 'Attendee list'}
+                                </div>
+                                {n.attendees?.length ? (
+                                  <div className="overflow-hidden rounded-lg border border-gray-200">
+                                    <table className="w-full text-left text-[11px]">
+                                      <thead className="bg-gray-50 text-gray-500">
+                                        <tr>
+                                          <th scope="col" className="w-12 px-2.5 py-1.5">
+                                            {lang === 'th' ? 'ลำดับ' : 'No.'}
+                                          </th>
+                                          <th scope="col" className="px-2.5 py-1.5">
+                                            {lang === 'th' ? 'ชื่อผู้เข้าอบรม' : 'Trainee name'}
+                                          </th>
+                                          <th scope="col" className="px-2.5 py-1.5">
+                                            {t.position}
+                                          </th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-gray-100">
+                                        {n.attendees.map((attendee, index) => {
+                                          const attendeeRecord =
+                                            typeof attendee === 'string'
+                                              ? {
+                                                  name: attendee,
+                                                  position:
+                                                    users.find(
+                                                      (user) => user.fullName === attendee
+                                                    )?.position || '',
+                                                }
+                                              : attendee || {};
+                                          return (
+                                            <tr
+                                              key={`${attendeeRecord.name || attendeeRecord.fullName}-${index}`}
+                                            >
+                                              <td className="px-2.5 py-1.5 text-gray-500">
+                                                {index + 1}
+                                              </td>
+                                              <td className="px-2.5 py-1.5 text-gray-800">
+                                                {attendeeRecord.name ||
+                                                  attendeeRecord.fullName ||
+                                                  ''}
+                                              </td>
+                                              <td className="px-2.5 py-1.5 text-gray-600">
+                                                {attendeeRecord.position || '—'}
+                                              </td>
+                                            </tr>
+                                          );
+                                        })}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                ) : (
+                                  <p className="text-xs text-gray-500">
+                                    {lang === 'th'
+                                      ? 'ไม่มีรายชื่อผู้เข้าอบรม'
+                                      : 'No attendees listed'}
+                                  </p>
+                                )}
+                              </div>
+                              {n.approvalStatus === 'pending' ? (
+                                <button
+                                  type="button"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    handleApproveTraining(n);
+                                  }}
+                                  className="mt-2 px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer"
+                                >
+                                  {lang === 'th' ? 'อนุมัติการอบรม' : 'Approve training'}
+                                </button>
+                              ) : (
+                                <p className="mt-2 text-[11px] font-semibold text-emerald-700">
+                                  {lang === 'th'
+                                    ? `อนุมัติแล้วโดย ${n.approvedBy || ''}`
+                                    : `Approved by ${n.approvedBy || ''}`}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <>
+                              <div className="text-xs text-gray-900">
+                                <span className="font-bold">{n.fromName}</span> mentioned you in{' '}
+                                <span className="font-semibold text-[#4B89F3]">{n.sourceLabel}</span>
+                              </div>
+                              <p className="text-xs text-gray-600 mt-1">"{n.snippet}"</p>
+                            </>
+                          )}
                         </div>
                       </div>
                       <span className="text-[11px] text-gray-400 shrink-0">{n.time}</span>
@@ -5400,9 +7855,9 @@ export default function App() {
         >
           <form
             onSubmit={handleSaveProfile}
-            className="bg-white rounded-2xl max-w-md w-full p-5 shadow-xl space-y-4"
+            className="bg-white rounded-2xl max-w-3xl max-h-[90vh] overflow-y-auto w-full p-5 shadow-xl space-y-4"
           >
-            <div className="flex items-center justify-between border-b pb-3">
+            <div className="flex items-center justify-between pb-3">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-full bg-[#DDF2D1] text-[#2D4A22] flex items-center justify-center font-bold text-sm">
                   {currentUser.fullName.charAt(0).toUpperCase()}
@@ -5416,6 +7871,180 @@ export default function App() {
                 <X className="w-4 h-4 text-gray-400" />
               </button>
             </div>
+
+            <section className="rounded-xl border border-blue-100 bg-blue-50/40 p-4 space-y-3">
+              {attendanceTrackingError && (
+                <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                  {attendanceTrackingError}
+                </p>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-sm font-bold text-gray-900">{t.trainingDashboard}</h4>
+                <span className="text-[11px] text-gray-500">
+                  {currentUser.position} · {currentUser.course || 'OC'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 lg:grid-cols-3 gap-2">
+                <div className="rounded-lg bg-white border border-gray-100 p-3">
+                  <div className="text-[11px] text-gray-500">{t.approvedHours}</div>
+                  <div className="mt-1 text-lg font-bold text-emerald-700">
+                    {approvedTrainingHours.toFixed(1)}{' '}
+                    <span className="text-xs font-medium">{t.hoursUnit}</span>
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white border border-blue-100 p-3">
+                  <div className="text-[11px] text-gray-500">{t.actualTrackedHours}</div>
+                  <div className="mt-1 text-lg font-bold text-blue-700">
+                    {actualTrackedTrainingHours.toFixed(1)}{' '}
+                    <span className="text-xs font-medium">{t.hoursUnit}</span>
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white border border-gray-100 p-3">
+                  <div className="text-[11px] text-gray-500">{t.pendingHours}</div>
+                  <div className="mt-1 text-lg font-bold text-amber-700">
+                    {pendingTrainingHours.toFixed(1)}{' '}
+                    <span className="text-xs font-medium">{t.hoursUnit}</span>
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white border border-gray-100 p-3">
+                  <div className="text-[11px] text-gray-500">{t.approvedSessions}</div>
+                  <div className="mt-1 text-lg font-bold text-gray-900">
+                    {approvedTrainingSessions.length}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white border border-gray-100 p-3">
+                  <div className="text-[11px] text-gray-500">{t.pendingApproval}</div>
+                  <div className="mt-1 text-lg font-bold text-amber-700">
+                    {pendingTrainingSessions.length}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white border border-gray-100 p-3">
+                  <div className="text-[11px] text-gray-500">{t.completedModules}</div>
+                  <div className="mt-1 text-lg font-bold text-[#4B89F3]">
+                    {completedTrainingModules}
+                  </div>
+                </div>
+              </div>
+              <p className="text-[11px] leading-relaxed text-gray-500">
+                {t.trainingHoursBasis}
+              </p>
+              <div>
+                <h5 className="text-xs font-bold text-gray-800 mb-2">{t.trainingHistory}</h5>
+                {myTrainingSessions.length === 0 ? (
+                  <p className="rounded-lg bg-white px-3 py-4 text-center text-xs text-gray-400">
+                    {t.trainingRecordEmpty}
+                  </p>
+                ) : (
+                  <div className="max-h-52 overflow-y-auto space-y-2">
+                    {myTrainingSessions.slice(0, 8).map((post) => {
+                      const statusLabel =
+                        post.approvalStatus === 'approved'
+                          ? t.statusApproved
+                          : post.approvalStatus === 'pending'
+                          ? t.statusPending
+                          : t.statusScheduled;
+                      const statusClass =
+                        post.approvalStatus === 'approved'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : post.approvalStatus === 'pending'
+                          ? 'bg-amber-50 text-amber-700'
+                          : 'bg-gray-100 text-gray-600';
+
+                      return (
+                        <div
+                          key={post.id}
+                          className="rounded-lg bg-white border border-gray-100 px-3 py-2.5"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-gray-900 break-words">
+                                {post.subject || post.content || 'Training'}
+                              </div>
+                              <div className="mt-1 text-[11px] text-gray-500">
+                                {post.date || '-'} · {post.timeRange || '-'} · {post.course || 'OC'}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-[11px] text-gray-600">
+                                {getTrainingDurationHours(post).toFixed(1)} {t.hoursUnit}
+                              </span>
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusClass}`}
+                              >
+                                {statusLabel}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              <div>
+                <h5 className="text-xs font-bold text-gray-800 mb-2">
+                  {t.actualSessionHistory}
+                </h5>
+                {trackedTrainingSessions.length === 0 ? (
+                  <p className="rounded-lg bg-white px-3 py-4 text-center text-xs text-gray-400">
+                    {t.noTrackedTrainingSessions}
+                  </p>
+                ) : (
+                  <div className="max-h-52 overflow-y-auto space-y-2">
+                    {trackedTrainingSessions.slice(0, 8).map((session) => {
+                      const statusLabel =
+                        session.status === 'completed'
+                          ? t.sessionStatusCompleted
+                          : session.status === 'paused'
+                          ? t.sessionStatusPaused
+                          : session.status === 'active'
+                          ? t.sessionStatusActive
+                          : t.sessionStatusIncomplete;
+                      const statusClass =
+                        session.status === 'completed'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : session.status === 'paused'
+                          ? 'bg-amber-50 text-amber-700'
+                          : session.status === 'active'
+                          ? 'bg-blue-50 text-blue-700'
+                          : 'bg-gray-100 text-gray-600';
+                      const startedAt = new Date(session.startedAt * 1000).toLocaleString(
+                        lang === 'th' ? 'th-TH' : 'en-US',
+                        { dateStyle: 'short', timeStyle: 'short' }
+                      );
+
+                      return (
+                        <div
+                          key={session.id}
+                          className="rounded-lg bg-white border border-gray-100 px-3 py-2.5"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-gray-900 break-words">
+                                {session.meetingTitle}
+                              </div>
+                              <div className="mt-1 text-[11px] text-gray-500">
+                                {startedAt} · {session.course}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-[11px] text-gray-600">
+                                {(session.creditedSeconds / 3600).toFixed(2)} {t.hoursUnit}
+                              </span>
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusClass}`}
+                              >
+                                {statusLabel}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </section>
 
             <div className="space-y-3 text-xs">
               <div>
@@ -5474,7 +8103,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="pt-3 border-t flex items-center justify-between">
+            <div className="pt-3 flex items-center justify-between">
               <button
                 type="button"
                 onClick={handleLogout}
@@ -5515,8 +8144,16 @@ export default function App() {
             onSubmit={handleSaveEditedPost}
             className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-xl space-y-3"
           >
-            <div className="flex justify-between items-center border-b pb-2.5">
-              <h3 className="text-sm font-bold text-gray-900">Edit Announcement</h3>
+            <div className="flex justify-between items-center pb-2.5">
+              <h3 className="text-sm font-bold text-gray-900">
+                {editingPost.type === 'meeting'
+                  ? lang === 'th'
+                    ? 'แก้ไขโพสต์ประชุม'
+                    : 'Edit Meeting Post'
+                  : lang === 'th'
+                  ? 'แก้ไขโพสต์'
+                  : 'Edit Post'}
+              </h3>
               <button type="button" onClick={() => setEditingPost(null)}>
                 <X className="w-4 h-4 text-gray-400" />
               </button>
@@ -5543,6 +8180,31 @@ export default function App() {
               onChange={(e) => setEditingPost({ ...editingPost, content: e.target.value })}
               className="w-full text-xs border border-gray-200 rounded-lg p-2.5"
             />
+            {editingPost.type === 'meeting' && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select
+                  value={editingPost.platform || 'Google Meet'}
+                  onChange={(event) =>
+                    setEditingPost({ ...editingPost, platform: event.target.value })
+                  }
+                  className="text-xs border border-emerald-200 rounded-lg bg-white p-2"
+                >
+                  <option value="Google Meet">Google Meet</option>
+                  <option value="Zoom">Zoom</option>
+                  <option value="Microsoft Teams">Microsoft Teams</option>
+                </select>
+                <input
+                  type="url"
+                  required
+                  value={editingPost.meetLink || ''}
+                  onChange={(event) =>
+                    setEditingPost({ ...editingPost, meetLink: event.target.value })
+                  }
+                  placeholder="https://meet.google.com/..."
+                  className="sm:col-span-2 text-xs border border-emerald-200 rounded-lg p-2"
+                />
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <DatePickerDropdown
                 value={editingPost.date || ''}
@@ -5595,7 +8257,7 @@ export default function App() {
             onSubmit={handleSaveEditedMeeting}
             className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-xl space-y-3"
           >
-            <div className="flex justify-between items-center border-b pb-2.5">
+            <div className="flex justify-between items-center pb-2.5">
               <h3 className="text-sm font-bold text-gray-900">Edit Online Meeting</h3>
               <button type="button" onClick={() => setEditingMeeting(null)}>
                 <X className="w-4 h-4 text-gray-400" />
@@ -5654,7 +8316,162 @@ export default function App() {
         </div>
       )}
 
-      {/* ==================== MODAL: CREATE / EDIT CADDIE CHAPTER + QUIZ BUILDER ==================== */}
+      {/* ==================== MODAL: CREATE / EDIT E-LEARNING COURSE CARD ==================== */}
+      {collectionModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) closeCollectionModal();
+          }}
+        >
+          <form
+            onSubmit={handleSaveCollection}
+            className="max-h-[92vh] w-full max-w-xl space-y-4 overflow-y-auto rounded-2xl bg-white p-5 shadow-xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-gray-900">
+                {editingCollection
+                  ? lang === 'th'
+                    ? 'แก้ไขการ์ดหัวข้อ'
+                    : 'Edit course card'
+                  : lang === 'th'
+                  ? 'สร้างการ์ดหัวข้อ'
+                  : 'Create course card'}
+              </h3>
+              <button type="button" onClick={closeCollectionModal}>
+                <X className="h-4 w-4 text-gray-400" />
+              </button>
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-gray-700">
+                {lang === 'th' ? 'ชื่อหัวข้อ *' : 'Course title *'}
+              </label>
+              <input
+                type="text"
+                required
+                value={collectionTitle}
+                onChange={(event) => setCollectionTitle(event.target.value)}
+                className="w-full rounded-lg border border-gray-200 px-3 py-2.5 text-xs focus:border-[#4B89F3] focus:outline-none"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-xs font-semibold text-gray-700">
+                {lang === 'th' ? 'คำอธิบาย' : 'Description'}
+              </label>
+              <textarea
+                rows={2}
+                value={collectionDescription}
+                onChange={(event) => setCollectionDescription(event.target.value)}
+                className="w-full rounded-lg border border-gray-200 px-3 py-2.5 text-xs focus:border-[#4B89F3] focus:outline-none"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold text-gray-700">
+                {lang === 'th' ? 'ภาพประกอบบนการ์ด' : 'Card cover image'}
+              </label>
+              <div className="h-40 overflow-hidden rounded-xl border border-gray-200">
+                <TrainingCollectionCover
+                  fileStorageId={collectionImageStorageId}
+                  title={collectionTitle}
+                />
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-gray-200 px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50">
+                <ImageIcon className="h-4 w-4 text-[#4B89F3]" />
+                {collectionImageBusy
+                  ? lang === 'th'
+                    ? 'กำลังอัปโหลด...'
+                    : 'Uploading...'
+                  : lang === 'th'
+                  ? 'เลือกรูปภาพ'
+                  : 'Choose image'}
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={handleUploadCollectionImage}
+                  disabled={collectionImageBusy}
+                  className="hidden"
+                />
+              </label>
+              {collectionImageStorageId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (collectionImageStorageId !== editingCollection?.imageStorageId) {
+                      deleteTrainingFile(collectionImageStorageId).catch((error) =>
+                        console.error('Could not remove the e-learning card image:', error)
+                      );
+                    }
+                    setCollectionImageStorageId('');
+                  }}
+                  className="ml-2 text-xs font-medium text-rose-600 hover:underline"
+                >
+                  {lang === 'th' ? 'นำรูปออก' : 'Remove image'}
+                </button>
+              )}
+              {collectionImageError && (
+                <p className="text-xs text-rose-600">{collectionImageError}</p>
+              )}
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-gray-200 bg-gray-50 p-3">
+              <label className="block text-xs font-semibold text-gray-700">
+                {lang === 'th' ? 'ผู้ที่เห็นการ์ดหัวข้อนี้' : 'Who can see this course?'}
+              </label>
+              <select
+                value={collectionVisType}
+                onChange={(event) => setCollectionVisType(event.target.value)}
+                className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs text-gray-700 focus:border-[#4B89F3] focus:outline-none"
+              >
+                <option value="all">{t.visEveryone}</option>
+                <option value="specific">
+                  {lang === 'th' ? 'เลือกพนักงาน' : 'Select employees'}
+                </option>
+              </select>
+              {collectionVisType === 'specific' && (
+                <MultiSelectDropdown
+                  options={users.map((user) => ({
+                    value: user.id,
+                    label: user.fullName,
+                    description: `ID: ${user.empId} • ${user.position || ''}`,
+                  }))}
+                  value={collectionAllowedIds}
+                  onChange={setCollectionAllowedIds}
+                  placeholder={
+                    lang === 'th' ? 'เลือกผู้ที่มีสิทธิ์เห็น' : 'Choose who can view'
+                  }
+                  lang={lang}
+                />
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-gray-100 pt-3">
+              <button
+                type="button"
+                onClick={closeCollectionModal}
+                className="rounded-lg border border-gray-200 px-3.5 py-2 text-xs text-gray-600 hover:bg-gray-50"
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="submit"
+                disabled={collectionImageBusy}
+                className="rounded-lg bg-[#4B89F3] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3A78E2] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {editingCollection
+                  ? t.saveChanges
+                  : lang === 'th'
+                  ? 'สร้างการ์ด'
+                  : t.create}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ==================== MODAL: CREATE / EDIT E-LEARNING LESSON + QUIZ BUILDER ==================== */}
       {chapterModalOpen && (
         <div
           className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
@@ -5666,7 +8483,7 @@ export default function App() {
             onSubmit={handleSaveChapter}
             className="bg-white rounded-2xl max-w-2xl w-full p-5 shadow-xl max-h-[92vh] flex flex-col space-y-3"
           >
-            <div className="flex justify-between items-center border-b pb-2.5">
+            <div className="flex justify-between items-center pb-2.5">
               <h3 className="text-sm font-bold text-gray-900">
                 {editingChapter ? t.editChapterBtn : t.createChapterBtn}
               </h3>
@@ -5677,15 +8494,37 @@ export default function App() {
 
             <div className="overflow-y-auto flex-1 space-y-3.5 pr-1 text-xs">
               <div>
-                <label className="block font-semibold text-gray-700 mb-1">Chapter Title *</label>
+                <label className="block font-semibold text-gray-700 mb-1">
+                  {lang === 'th' ? 'ชื่อบทเรียน *' : 'Lesson title *'}
+                </label>
                 <input
                   type="text"
                   required
-                  placeholder="e.g., Chapter 3: Golf Course Safety Rules"
+                  placeholder={
+                    lang === 'th' ? 'เช่น ความปลอดภัยในสนามกอล์ฟ' : 'e.g., Golf Course Safety Rules'
+                  }
                   value={chapTitle}
                   onChange={(e) => setChapTitle(e.target.value)}
                   className="w-full border border-gray-200 rounded-lg p-2.5"
                 />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">
+                  {t.chapterTrainingHours}
+                </label>
+                <select
+                  value={chapTrainingHours}
+                  onChange={(event) => setChapTrainingHours(event.target.value)}
+                  className="w-full border border-gray-200 rounded-lg bg-white p-2.5"
+                >
+                  <option value="">{t.chapterNoTrainingHours}</option>
+                  {[0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4].map((hours) => (
+                    <option key={hours} value={hours}>
+                      {hours} {t.hoursUnit}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div>
@@ -5704,8 +8543,8 @@ export default function App() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="block font-bold text-gray-800">
                     {lang === 'th'
-                      ? 'เอกสารประกอบการอบรม (PDF, Word, Excel, PowerPoint, รูปภาพ หรือ Google Docs/Sheets/Slides)'
-                      : 'Training Materials (PDF, Word, Excel, PowerPoint, Image, or Google Docs/Sheets/Slides)'}
+                      ? 'วิดีโอและเอกสารประกอบการอบรม'
+                      : 'Training Videos and Materials'}
                   </label>
                   <div className="inline-flex rounded-lg bg-white border border-gray-200 p-0.5 text-[11px] font-semibold">
                     <button
@@ -5755,12 +8594,12 @@ export default function App() {
                           : 'Click to select files (multiple supported)'}
                       </span>
                       <span className="text-[11px] text-gray-500 mt-0.5">
-                        PDF (.pdf), Word (.docx), Excel (.xlsx, .xls, .csv), PowerPoint (.pptx), Text (.txt), Image (.png, .jpg)
+                        PDF, Word, Excel, PowerPoint, Text, Image, and video (.mp4, .webm, .mov)
                       </span>
                       <input
                         type="file"
                         multiple
-                        accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt,.md,.png,.jpg,.jpeg,.webp,.gif"
+                        accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt,.md,.png,.jpg,.jpeg,.webp,.gif,.mp4,.m4v,.mov,.webm,.ogv,.ogg,video/*"
                         onChange={handleUploadChapterFiles}
                         disabled={chapUploadBusy}
                         className="hidden"
@@ -5861,54 +8700,33 @@ export default function App() {
               {/* Access Control */}
               <div className="p-3 bg-gray-50 rounded-xl border border-gray-200 space-y-2">
                 <label className="block font-bold text-gray-800">
-                  Who can view this chapter?
+                  {lang === 'th' ? 'ผู้ที่เห็นบทเรียนนี้' : 'Who can view this lesson?'}
                 </label>
-                <div className="flex gap-4">
-                  <label className="flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="radio"
-                      checked={chapVisType === 'all'}
-                      onChange={() => setChapVisType('all')}
-                    />
-                    <span>Everyone (All)</span>
-                  </label>
-                  <label className="flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="radio"
-                      checked={chapVisType === 'specific'}
-                      onChange={() => setChapVisType('specific')}
-                    />
-                    <span>Specific People Only</span>
-                  </label>
-                </div>
+                <select
+                  value={chapVisType}
+                  onChange={(event) => setChapVisType(event.target.value)}
+                  className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs text-gray-700 focus:border-[#4B89F3] focus:outline-none"
+                >
+                  <option value="all">{t.visEveryone}</option>
+                  <option value="specific">
+                    {lang === 'th' ? 'เลือกพนักงาน' : 'Select employees'}
+                  </option>
+                </select>
 
                 {chapVisType === 'specific' && (
-                  <div className="max-h-32 overflow-y-auto bg-white border border-gray-200 rounded-lg p-2 space-y-1.5 mt-2">
-                    {users.map((u) => {
-                      const checked = chapAllowedIds.includes(u.id);
-                      return (
-                        <label
-                          key={u.id}
-                          className="flex items-center gap-2 text-xs cursor-pointer hover:bg-gray-50 p-1 rounded"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => {
-                              setChapAllowedIds(
-                                checked
-                                  ? chapAllowedIds.filter((id) => id !== u.id)
-                                  : [...chapAllowedIds, u.id]
-                              );
-                            }}
-                          />
-                          <span className="font-bold">{u.empId}</span>
-                          <span>{u.fullName}</span>
-                          <span className="text-[10px] text-gray-400">({u.position})</span>
-                        </label>
-                      );
-                    })}
-                  </div>
+                  <MultiSelectDropdown
+                    options={users.map((user) => ({
+                      value: user.id,
+                      label: user.fullName,
+                      description: `ID: ${user.empId} • ${user.position || ''}`,
+                    }))}
+                    value={chapAllowedIds}
+                    onChange={setChapAllowedIds}
+                    placeholder={
+                      lang === 'th' ? 'เลือกผู้ที่มีสิทธิ์เห็น' : 'Choose who can view'
+                    }
+                    lang={lang}
+                  />
                 )}
               </div>
 
@@ -5918,114 +8736,151 @@ export default function App() {
                   <div>
                     <div className="font-bold text-purple-900 flex items-center gap-1.5">
                       <Award className="w-4 h-4 text-purple-600" />
-                      Chapter Post-Test Quiz (แบบทดสอบท้ายบท)
+                      {lang === 'th'
+                        ? 'แบบทดสอบท้ายบทเรียน'
+                        : 'Lesson Post-Test Quiz'}
                     </div>
                     <div className="text-[11px] text-purple-700">
-                      Caddies must pass this quiz to earn the green completion checkmark.
+                      {lang === 'th'
+                        ? 'ผู้เรียนต้องสอบผ่านเพื่อบันทึกสถานะเรียนจบบทนี้'
+                        : 'Learners must pass this quiz to complete the lesson.'}
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-semibold text-gray-700">Passing Score %:</span>
-                    <input
-                      type="number"
-                      min="1"
-                      max="100"
-                      value={chapPassingScore}
-                      onChange={(e) => setChapPassingScore(e.target.value)}
-                      className="w-16 border border-gray-300 rounded px-2 py-1 text-center bg-white"
-                    />
-                  </div>
+                  <select
+                    value={chapHasQuiz ? 'yes' : 'no'}
+                    onChange={(event) => {
+                      const enabled = event.target.value === 'yes';
+                      setChapHasQuiz(enabled);
+                      if (enabled && chapQuestions.length === 0) {
+                        setChapQuestions([
+                          {
+                            id: `q-${Date.now()}`,
+                            question: '',
+                            options: ['', '', '', ''],
+                            correctIndex: 0,
+                          },
+                        ]);
+                      }
+                    }}
+                    className="rounded-lg border border-purple-200 bg-white px-3 py-2 text-xs font-semibold text-gray-700"
+                  >
+                    <option value="yes">{t.chapterHasQuiz}</option>
+                    <option value="no">{t.chapterNoQuiz}</option>
+                  </select>
                 </div>
 
-                {chapQuestions.map((q, qIdx) => (
-                  <div
-                    key={q.id}
-                    className="bg-white p-3 rounded-xl border border-purple-100 space-y-2"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-purple-800">Question {qIdx + 1}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setChapQuestions(chapQuestions.filter((item) => item.id !== q.id))
-                        }
-                        className="text-rose-500 hover:underline text-[11px]"
+                {chapHasQuiz && (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-semibold text-gray-700">
+                        Passing Score %:
+                      </span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="100"
+                        value={chapPassingScore}
+                        onChange={(e) => setChapPassingScore(e.target.value)}
+                        className="w-16 border border-gray-300 rounded px-2 py-1 text-center bg-white"
+                      />
+                    </div>
+                    {chapQuestions.map((q, qIdx) => (
+                      <div
+                        key={q.id}
+                        className="bg-white p-3 rounded-xl border border-purple-100 space-y-2"
                       >
-                        Remove
-                      </button>
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Enter quiz question..."
-                      value={q.question}
-                      onChange={(e) =>
-                        setChapQuestions(
-                          chapQuestions.map((item) =>
-                            item.id === q.id ? { ...item, question: e.target.value } : item
-                          )
-                        )
-                      }
-                      className="w-full border border-gray-200 rounded-lg p-2"
-                    />
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {q.options.map((opt, optIdx) => (
-                        <div key={optIdx} className="flex items-center gap-1.5">
-                          <input
-                            type="radio"
-                            name={`correct-${q.id}`}
-                            checked={q.correctIndex === optIdx}
-                            onChange={() =>
-                              setChapQuestions(
-                                chapQuestions.map((item) =>
-                                  item.id === q.id ? { ...item, correctIndex: optIdx } : item
-                                )
-                              )
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-purple-800">
+                            Question {qIdx + 1}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setChapQuestions(chapQuestions.filter((item) => item.id !== q.id))
                             }
-                            title="Mark as correct answer"
-                          />
-                          <input
-                            type="text"
-                            placeholder={`Choice ${String.fromCharCode(65 + optIdx)}`}
-                            value={opt}
-                            onChange={(e) => {
-                              const updatedOpts = [...q.options];
-                              updatedOpts[optIdx] = e.target.value;
-                              setChapQuestions(
-                                chapQuestions.map((item) =>
-                                  item.id === q.id ? { ...item, options: updatedOpts } : item
-                                )
-                              );
-                            }}
-                            className="flex-1 border border-gray-200 rounded-lg px-2.5 py-1.5"
-                          />
+                            className="text-rose-500 hover:underline text-[11px]"
+                          >
+                            Remove
+                          </button>
                         </div>
-                      ))}
-                    </div>
-                  </div>
-                ))}
+                        <input
+                          type="text"
+                          placeholder="Enter quiz question..."
+                          value={q.question}
+                          onChange={(e) =>
+                            setChapQuestions(
+                              chapQuestions.map((item) =>
+                                item.id === q.id ? { ...item, question: e.target.value } : item
+                              )
+                            )
+                          }
+                          className="w-full border border-gray-200 rounded-lg p-2"
+                        />
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {q.options.map((opt, optIdx) => (
+                            <div key={optIdx} className="flex items-center gap-1.5">
+                              <input
+                                type="radio"
+                                name={`correct-${q.id}`}
+                                checked={q.correctIndex === optIdx}
+                                onChange={() =>
+                                  setChapQuestions(
+                                    chapQuestions.map((item) =>
+                                      item.id === q.id
+                                        ? { ...item, correctIndex: optIdx }
+                                        : item
+                                    )
+                                  )
+                                }
+                                title="Mark as correct answer"
+                              />
+                              <input
+                                type="text"
+                                placeholder={`Choice ${String.fromCharCode(65 + optIdx)}`}
+                                value={opt}
+                                onChange={(e) => {
+                                  const updatedOpts = [...q.options];
+                                  updatedOpts[optIdx] = e.target.value;
+                                  setChapQuestions(
+                                    chapQuestions.map((item) =>
+                                      item.id === q.id
+                                        ? { ...item, options: updatedOpts }
+                                        : item
+                                    )
+                                  );
+                                }}
+                                className="flex-1 border border-gray-200 rounded-lg px-2.5 py-1.5"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    setChapQuestions([
-                      ...chapQuestions,
-                      {
-                        id: `q-${Date.now()}`,
-                        question: '',
-                        options: ['', '', '', ''],
-                        correctIndex: 0,
-                      },
-                    ])
-                  }
-                  className="bg-purple-600 hover:bg-purple-700 text-white text-[11px] font-semibold px-3 py-1.5 rounded-lg inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Add Quiz Question
-                </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChapQuestions([
+                          ...chapQuestions,
+                          {
+                            id: `q-${Date.now()}`,
+                            question: '',
+                            options: ['', '', '', ''],
+                            correctIndex: 0,
+                          },
+                        ])
+                      }
+                      className="bg-purple-600 hover:bg-purple-700 text-white text-[11px] font-semibold px-3 py-1.5 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add Quiz Question
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
-            <div className="border-t pt-3 flex justify-end gap-2">
+            <div className="pt-3 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setChapterModalOpen(false)}
@@ -6046,53 +8901,58 @@ export default function App() {
 
       {/* ==================== MODAL: STUDY CHAPTER & TAKE QUIZ ==================== */}
       {readingChapter && (
-        <div
-          className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-3 sm:p-4"
-          onClick={(event) => {
-            if (event.target === event.currentTarget) setReadingChapter(null);
-          }}
-        >
-          <div className="bg-white rounded-2xl max-w-4xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
-            <div className="px-5 py-3.5 border-b border-gray-200 flex items-center justify-between">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="text-[11px] font-bold bg-blue-50 text-[#4B89F3] px-2 py-0.5 rounded shrink-0">
+        <div className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-[#f6f7fa]">
+          <header className="flex shrink-0 items-center justify-between gap-4 border-b border-gray-200 bg-white px-5 py-4 sm:px-8">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="shrink-0 rounded-full bg-rose-50 px-3 py-1 text-[11px] font-bold text-rose-600">
+                E-learning
+              </span>
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-gray-500">
                   {studyStep === 'lesson'
-                    ? 'Step 1: Lesson'
+                    ? lang === 'th' ? 'บทเรียน' : 'Lesson'
                     : studyStep === 'quiz'
-                    ? 'Step 2: Quiz'
-                    : 'Quiz Result'}
-                </span>
-                <h3 className="text-sm font-bold text-gray-900 truncate">
-                  {readingChapter.title}
-                </h3>
+                    ? lang === 'th' ? 'แบบทดสอบท้ายบท' : 'Post-Test Quiz'
+                    : lang === 'th' ? 'ผลแบบทดสอบ' : 'Quiz Result'}
+                </p>
+                <h1 className="truncate text-base font-bold text-gray-900 sm:text-lg">
+                  {formatLessonTitle(readingChapter.title)}
+                </h1>
               </div>
-              <button onClick={() => setReadingChapter(null)}>
-                <X className="w-4 h-4 text-gray-400" />
-              </button>
             </div>
+            <button
+              type="button"
+              onClick={closeStudyChapter}
+              aria-label={lang === 'th' ? 'ปิดบทเรียน' : 'Close lesson'}
+              className="shrink-0 rounded-lg border border-gray-200 p-2 text-gray-500 hover:bg-gray-50"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </header>
 
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {/* STEP 1: LESSON CONTENT */}
             {studyStep === 'lesson' && (
               <>
-                <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-4">
-                  <p className="text-sm text-gray-800 leading-relaxed whitespace-pre-line">
-                    {readingChapter.description}
-                  </p>
+                <TrainingDocumentViewer
+                  key={readingChapter.id}
+                  chapter={currentReadingChapter}
+                  lang={lang}
+                  lockedVideoIds={lockedVideoIds}
+                  watchedVideoIds={watchedVideoIds}
+                  studyLayout
+                  onVideoWatched={(videoId) =>
+                    handleMarkVideoWatched(readingChapter.id, videoId)
+                  }
+                />
 
-                  <TrainingDocumentViewer
-                    key={readingChapter.id}
-                    chapter={readingChapter}
-                    lang={lang}
-                  />
-                </div>
-
-                <div className="px-5 py-3.5 bg-gray-50 border-t border-gray-200 flex items-center justify-between">
-                  <span className="text-[11px] text-gray-500">
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-gray-200 bg-white px-5 py-3.5 sm:px-8">
+                  <span className="text-xs text-gray-500">
                     {readingChapter.quizQuestions?.length > 0
-                      ? `Includes ${readingChapter.quizQuestions.length} quiz questions (Pass: ${
-                          readingChapter.passingScore || 70
-                        }%)`
-                      : 'No quiz attached to this chapter.'}
+                      ? lang === 'th'
+                        ? `แบบทดสอบ ${readingChapter.quizQuestions.length} ข้อ (ผ่าน ${readingChapter.passingScore || 70}%)`
+                        : `${readingChapter.quizQuestions.length} quiz questions (Pass: ${readingChapter.passingScore || 70}%)`
+                      : t.chapterNoQuiz}
                   </span>
 
                   {readingChapter.quizQuestions?.length > 0 ? (
@@ -6238,7 +9098,7 @@ export default function App() {
                     <RotateCcw className="w-3.5 h-3.5" /> {t.retakeQuizBtn}
                   </button>
                   <button
-                    onClick={() => setReadingChapter(null)}
+                    onClick={closeStudyChapter}
                     className="bg-[#4B89F3] text-white text-xs font-semibold px-5 py-2 rounded-xl cursor-pointer"
                   >
                     Done
@@ -6259,10 +9119,10 @@ export default function App() {
           }}
         >
           <div className="bg-white rounded-2xl max-w-2xl w-full p-5 shadow-xl space-y-4">
-            <div className="flex justify-between items-center border-b pb-2.5">
+            <div className="flex justify-between items-center pb-2.5">
               <h3 className="text-sm font-bold text-gray-900">
                 {lang === 'th' ? 'ผลแบบทดสอบ: ' : 'Quiz results: '}
-                {progressModalChapter.title}
+                {formatLessonTitle(progressModalChapter.title)}
               </h3>
               <button type="button" onClick={() => setProgressModalChapter(null)}>
                 <X className="w-4 h-4 text-gray-400" />
@@ -6505,7 +9365,7 @@ export default function App() {
       )}
 
       {/* ==================== MODAL: ADD DEPARTMENT CHANNEL ==================== */}
-      {addChannelOpen && (
+      {addChannelOpen && canAddChannel && (
         <div
           className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
           onClick={(event) => {
@@ -6521,7 +9381,7 @@ export default function App() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (!newChannelName.trim()) return;
+              if (!canAddChannel || !newChannelName.trim()) return;
               const id = `ch-${Date.now()}`;
               const newCh = {
                 id,
@@ -6577,76 +9437,41 @@ export default function App() {
               <label className="block text-xs font-semibold text-gray-700">
                 {t.channelVisLabel}
               </label>
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setNewChannelVisType('all')}
-                  className={`py-1.5 px-2 rounded-lg text-xs font-medium border text-center transition cursor-pointer ${
-                    newChannelVisType === 'all'
-                      ? 'bg-blue-50 border-[#4B89F3] text-[#4B89F3] font-bold'
-                      : 'border-gray-200 text-gray-600 hover:bg-gray-50'
-                  }`}
-                >
-                  👁️ {t.visEveryone}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setNewChannelVisType('departments')}
-                  className={`py-1.5 px-2 rounded-lg text-xs font-medium border text-center transition cursor-pointer ${
-                    newChannelVisType === 'departments'
-                      ? 'bg-blue-50 border-[#4B89F3] text-[#4B89F3] font-bold'
-                      : 'border-gray-200 text-gray-600 hover:bg-gray-50'
-                  }`}
-                >
-                  🏢 {t.visDept}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setNewChannelVisType('users')}
-                  className={`py-1.5 px-2 rounded-lg text-xs font-medium border text-center transition cursor-pointer ${
-                    newChannelVisType === 'users'
-                      ? 'bg-blue-50 border-[#4B89F3] text-[#4B89F3] font-bold'
-                      : 'border-gray-200 text-gray-600 hover:bg-gray-50'
-                  }`}
-                >
-                  👤 {t.visUsers}
-                </button>
-              </div>
-
-              {newChannelVisType === 'departments' && (
-                <div className="p-2.5 rounded-lg border border-blue-200 bg-blue-50/30 space-y-2 mt-2">
-                  <div className="text-[11px] font-semibold text-gray-700">
-                    {t.selectDeptHelp}
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
-                    {departments.map((dept) => {
-                      const checked = newChannelAllowedDepts.includes(dept);
-                      return (
-                        <label
-                          key={dept}
-                          className="flex items-center gap-2 text-xs text-gray-700 p-1.5 rounded hover:bg-white cursor-pointer"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => {
-                              if (checked) {
-                                setNewChannelAllowedDepts(
-                                  newChannelAllowedDepts.filter((d) => d !== dept)
-                                );
-                              } else {
-                                setNewChannelAllowedDepts([...newChannelAllowedDepts, dept]);
-                              }
-                            }}
-                            className="rounded text-[#4B89F3]"
-                          />
-                          <span>{dept}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
+              <select
+                value={
+                  newChannelVisType === 'departments'
+                    ? `department:${newChannelAllowedDepts[0] || ''}`
+                    : newChannelVisType
+                }
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (value.startsWith('department:')) {
+                    setNewChannelVisType('departments');
+                    setNewChannelAllowedDepts(
+                      value.slice('department:'.length)
+                        ? [value.slice('department:'.length)]
+                        : []
+                    );
+                  } else {
+                    setNewChannelVisType(value);
+                    setNewChannelAllowedDepts([]);
+                  }
+                }}
+                className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs text-gray-700 focus:outline-none focus:border-[#4B89F3]"
+              >
+                <option value="all">{t.visEveryone}</option>
+                <optgroup label={t.visDept}>
+                  <option value="department:" disabled>
+                    {lang === 'th' ? 'เลือกแผนก' : 'Select department'}
+                  </option>
+                  {channelDepartmentOptions.map((dept) => (
+                    <option key={dept} value={`department:${dept}`}>
+                      {dept}
+                    </option>
+                  ))}
+                </optgroup>
+                <option value="users">{t.visUsers}</option>
+              </select>
 
               {newChannelVisType === 'users' && (
                 <div className="p-2.5 rounded-lg border border-blue-200 bg-blue-50/30 space-y-2 mt-2">
@@ -6774,95 +9599,44 @@ export default function App() {
               <label className="block text-xs font-semibold text-gray-700">
                 {t.channelVisLabel}
               </label>
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setEditingChannel({ ...editingChannel, visibilityType: 'all' })
-                  }
-                  className={`py-1.5 px-2 rounded-lg text-xs font-medium border text-center transition cursor-pointer ${
-                    (editingChannel.visibilityType || 'all') === 'all'
-                      ? 'bg-blue-50 border-[#4B89F3] text-[#4B89F3] font-bold'
-                      : 'border-gray-200 text-gray-600 hover:bg-gray-50'
-                  }`}
-                >
-                  👁️ {t.visEveryone}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
+              <select
+                value={
+                  editingChannel.visibilityType === 'departments'
+                    ? `department:${editingChannel.allowedDepartments?.[0] || ''}`
+                    : editingChannel.visibilityType || 'all'
+                }
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (value.startsWith('department:')) {
+                    const department = value.slice('department:'.length);
                     setEditingChannel({
                       ...editingChannel,
                       visibilityType: 'departments',
-                      allowedDepartments: editingChannel.allowedDepartments || [],
-                    })
-                  }
-                  className={`py-1.5 px-2 rounded-lg text-xs font-medium border text-center transition cursor-pointer ${
-                    editingChannel.visibilityType === 'departments'
-                      ? 'bg-blue-50 border-[#4B89F3] text-[#4B89F3] font-bold'
-                      : 'border-gray-200 text-gray-600 hover:bg-gray-50'
-                  }`}
-                >
-                  🏢 {t.visDept}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
+                      allowedDepartments: department ? [department] : [],
+                    });
+                  } else {
                     setEditingChannel({
                       ...editingChannel,
-                      visibilityType: 'users',
-                      allowedUserIds: editingChannel.allowedUserIds || [],
-                    })
+                      visibilityType: value,
+                      allowedDepartments: [],
+                    });
                   }
-                  className={`py-1.5 px-2 rounded-lg text-xs font-medium border text-center transition cursor-pointer ${
-                    editingChannel.visibilityType === 'users'
-                      ? 'bg-blue-50 border-[#4B89F3] text-[#4B89F3] font-bold'
-                      : 'border-gray-200 text-gray-600 hover:bg-gray-50'
-                  }`}
-                >
-                  👤 {t.visUsers}
-                </button>
-              </div>
-
-              {editingChannel.visibilityType === 'departments' && (
-                <div className="p-2.5 rounded-lg border border-blue-200 bg-blue-50/30 space-y-2 mt-2">
-                  <div className="text-[11px] font-semibold text-gray-700">
-                    {t.selectDeptHelp}
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
-                    {departments.map((dept) => {
-                      const allowed = editingChannel.allowedDepartments || [];
-                      const checked = allowed.includes(dept);
-                      return (
-                        <label
-                          key={dept}
-                          className="flex items-center gap-2 text-xs text-gray-700 p-1.5 rounded hover:bg-white cursor-pointer"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => {
-                              if (checked) {
-                                setEditingChannel({
-                                  ...editingChannel,
-                                  allowedDepartments: allowed.filter((d) => d !== dept),
-                                });
-                              } else {
-                                setEditingChannel({
-                                  ...editingChannel,
-                                  allowedDepartments: [...allowed, dept],
-                                });
-                              }
-                            }}
-                            className="rounded text-[#4B89F3]"
-                          />
-                          <span>{dept}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
+                }}
+                className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs text-gray-700 focus:outline-none focus:border-[#4B89F3]"
+              >
+                <option value="all">{t.visEveryone}</option>
+                <optgroup label={t.visDept}>
+                  <option value="department:" disabled>
+                    {lang === 'th' ? 'เลือกแผนก' : 'Select department'}
+                  </option>
+                  {channelDepartmentOptions.map((dept) => (
+                    <option key={dept} value={`department:${dept}`}>
+                      {dept}
+                    </option>
+                  ))}
+                </optgroup>
+                <option value="users">{t.visUsers}</option>
+              </select>
 
               {editingChannel.visibilityType === 'users' && (
                 <div className="p-2.5 rounded-lg border border-blue-200 bg-blue-50/30 space-y-2 mt-2">
@@ -6936,7 +9710,7 @@ export default function App() {
           }}
         >
           <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b pb-3">
+            <div className="flex items-center justify-between pb-3">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-5 h-5 text-[#4B89F3]" />
                 <h3 className="text-sm font-bold text-gray-900">{t.caddiePermTitle}</h3>
@@ -6950,7 +9724,7 @@ export default function App() {
               </button>
             </div>
 
-            {/* Section 1: Who can see Caddie Training (Book Icon) */}
+            {/* Section 1: Who can see E-learning */}
             <div className="space-y-2">
               <h4 className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
                 <BookOpen className="w-4 h-4 text-rose-500" />
@@ -6958,74 +9732,44 @@ export default function App() {
               </h4>
               <p className="text-[11px] text-gray-500">
                 {lang === 'th'
-                  ? 'เฉพาะแผนกหรือบุคคลที่ถูกเลือกเท่านั้นที่จะเห็น Icon รูปหนังสือในเมนูด้านซ้าย (หากไม่เลือก ไอคอนจะหายไป)'
-                  : 'Only selected departments or users will see the Caddie book icon in the left menu (otherwise it disappears).'}
+                  ? 'เฉพาะแผนกหรือบุคคลที่ถูกเลือกเท่านั้นที่จะเห็นเมนู E-learning'
+                  : 'Only selected departments or users can see E-learning.'}
               </p>
 
               <div className="p-3 bg-gray-50 rounded-xl border border-gray-200 space-y-2">
                 <div className="text-[11px] font-semibold text-gray-700">
                   {lang === 'th' ? 'เลือกแผนกที่มีสิทธิ์มองเห็น:' : 'Departments with view access:'}
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  {departments.map((dept) => {
-                    const checked = (caddieSettings.visibleDepartments || []).includes(dept);
-                    return (
-                      <label
-                        key={`caddie-vis-dept-${dept}`}
-                        className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer p-1 rounded hover:bg-white"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => {
-                            const cur = caddieSettings.visibleDepartments || [];
-                            const updated = checked
-                              ? cur.filter((d) => d !== dept)
-                              : [...cur, dept];
-                            setCaddieSettings({ ...caddieSettings, visibleDepartments: updated });
-                          }}
-                          className="rounded text-[#4B89F3]"
-                        />
-                        <span className={dept === 'Caddie' ? 'font-bold text-emerald-700' : ''}>
-                          {dept} {dept === 'Caddie' && '(Default)'}
-                        </span>
-                      </label>
-                    );
-                  })}
-                </div>
+                <MultiSelectDropdown
+                  options={departments.map((department) => ({
+                    value: department,
+                    label: department,
+                  }))}
+                  value={caddieSettings.visibleDepartments || []}
+                  onChange={(visibleDepartments) =>
+                    setCaddieSettings((current) => ({ ...current, visibleDepartments }))
+                  }
+                  placeholder={lang === 'th' ? 'เลือกแผนก' : 'Choose departments'}
+                  lang={lang}
+                />
 
                 <div className="pt-2 border-t border-gray-200">
                   <div className="text-[11px] font-semibold text-gray-700 mb-1">
                     {lang === 'th' ? 'เลือกบุคคลเพิ่มเติม:' : 'Additional individual users:'}
                   </div>
-                  <div className="grid grid-cols-1 gap-1 max-h-28 overflow-y-auto">
-                    {users.map((u) => {
-                      const checked = (caddieSettings.visibleUserIds || []).includes(u.id);
-                      return (
-                        <label
-                          key={`caddie-vis-user-${u.id}`}
-                          className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer p-1 rounded hover:bg-white"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => {
-                              const cur = caddieSettings.visibleUserIds || [];
-                              const updated = checked
-                                ? cur.filter((id) => id !== u.id)
-                                : [...cur, u.id];
-                              setCaddieSettings({ ...caddieSettings, visibleUserIds: updated });
-                            }}
-                            className="rounded text-[#4B89F3]"
-                          />
-                          <span>{u.fullName}</span>
-                          <span className="text-[10px] text-gray-400">
-                            (ID: {u.empId} • {u.position})
-                          </span>
-                        </label>
-                      );
-                    })}
-                  </div>
+                  <MultiSelectDropdown
+                    options={users.map((user) => ({
+                      value: user.id,
+                      label: user.fullName,
+                      description: `ID: ${user.empId} • ${user.position || ''}`,
+                    }))}
+                    value={caddieSettings.visibleUserIds || []}
+                    onChange={(visibleUserIds) =>
+                      setCaddieSettings((current) => ({ ...current, visibleUserIds }))
+                    }
+                    placeholder={lang === 'th' ? 'เลือกบุคคล' : 'Choose employees'}
+                    lang={lang}
+                  />
                 </div>
               </div>
             </div>
@@ -7044,68 +9788,41 @@ export default function App() {
                 <div className="text-[11px] font-semibold text-gray-700">
                   {lang === 'th' ? 'แผนกที่มีสิทธิ์จัดการเนื้อหา (Admin / IT / HR):' : 'Departments authorized to manage content:'}
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  {departments
-                    .filter((d) => d.toLowerCase() !== 'caddie')
-                    .map((dept) => {
-                      const checked = (caddieSettings.editorDepartments || []).includes(dept);
-                      return (
-                        <label
-                          key={`caddie-edit-dept-${dept}`}
-                          className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer p-1 rounded hover:bg-white"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => {
-                              const cur = caddieSettings.editorDepartments || [];
-                              const updated = checked
-                                ? cur.filter((d) => d !== dept)
-                                : [...cur, dept];
-                              setCaddieSettings({ ...caddieSettings, editorDepartments: updated });
-                            }}
-                            className="rounded text-[#4B89F3]"
-                          />
-                          <span>{dept}</span>
-                        </label>
-                      );
-                    })}
-                </div>
+                <MultiSelectDropdown
+                  options={departments
+                    .filter((department) => department.toLowerCase() !== 'caddie')
+                    .map((department) => ({ value: department, label: department }))}
+                  value={caddieSettings.editorDepartments || []}
+                  onChange={(editorDepartments) =>
+                    setCaddieSettings((current) => ({ ...current, editorDepartments }))
+                  }
+                  placeholder={lang === 'th' ? 'เลือกแผนก' : 'Choose departments'}
+                  lang={lang}
+                />
 
                 <div className="pt-2 border-t border-gray-200">
                   <div className="text-[11px] font-semibold text-gray-700 mb-1">
                     {lang === 'th' ? 'บุคคลที่มีสิทธิ์จัดการเนื้อหาเพิ่มเติม:' : 'Individual content managers:'}
                   </div>
-                  <div className="grid grid-cols-1 gap-1 max-h-28 overflow-y-auto">
-                    {users
-                      .filter((u) => u.role !== 'caddie' && (u.position || '').toLowerCase() !== 'caddie')
-                      .map((u) => {
-                        const checked = (caddieSettings.editorUserIds || []).includes(u.id);
-                        return (
-                          <label
-                            key={`caddie-edit-user-${u.id}`}
-                            className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer p-1 rounded hover:bg-white"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => {
-                                const cur = caddieSettings.editorUserIds || [];
-                                const updated = checked
-                                  ? cur.filter((id) => id !== u.id)
-                                  : [...cur, u.id];
-                                setCaddieSettings({ ...caddieSettings, editorUserIds: updated });
-                              }}
-                              className="rounded text-[#4B89F3]"
-                            />
-                            <span>{u.fullName}</span>
-                            <span className="text-[10px] text-gray-400">
-                              (ID: {u.empId} • {u.position})
-                            </span>
-                          </label>
-                        );
-                      })}
-                  </div>
+                  <MultiSelectDropdown
+                    options={users
+                      .filter(
+                        (user) =>
+                          user.role !== 'caddie' &&
+                          (user.position || '').toLowerCase() !== 'caddie'
+                      )
+                      .map((user) => ({
+                        value: user.id,
+                        label: user.fullName,
+                        description: `ID: ${user.empId} • ${user.position || ''}`,
+                      }))}
+                    value={caddieSettings.editorUserIds || []}
+                    onChange={(editorUserIds) =>
+                      setCaddieSettings((current) => ({ ...current, editorUserIds }))
+                    }
+                    placeholder={lang === 'th' ? 'เลือกผู้จัดการเนื้อหา' : 'Choose content managers'}
+                    lang={lang}
+                  />
                 </div>
               </div>
             </div>

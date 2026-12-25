@@ -5,12 +5,13 @@ import sqlite3 from 'sqlite3';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import { randomUUID } from 'crypto';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = 3001;
+const PORT = Number(process.env.PORT) || 3001;
 
 app.use(cors());
 app.use(express.json());
@@ -34,7 +35,9 @@ const storage = multer.diskStorage({
 const upload = multer({ storage });
 
 // เชื่อมต่อฐานข้อมูล SQLite
-const db = new sqlite3.Database(path.join(__dirname, 'training.db'));
+const db = new sqlite3.Database(
+  process.env.TRAINING_DB_PATH || path.join(__dirname, 'training.db')
+);
 
 const runQuery = (sql, params = []) =>
   new Promise((resolve, reject) => {
@@ -51,6 +54,17 @@ const allQuery = (sql, params = []) =>
       else resolve(rows);
     });
   });
+
+const getQuery = (sql, params = []) =>
+  new Promise((resolve, reject) => {
+    db.get(sql, params, (err, row) => {
+      if (err) reject(err);
+      else resolve(row);
+    });
+  });
+
+const ATTENDANCE_HEARTBEAT_MAX_GAP_SECONDS = 120;
+const ATTENDANCE_RESUME_GRACE_SECONDS = 10 * 60;
 
 // สร้างตารางและข้อมูลเริ่มต้น
 db.serialize(async () => {
@@ -138,6 +152,31 @@ db.serialize(async () => {
     instructor TEXT,
     location TEXT
   )`);
+
+  await runQuery(`CREATE TABLE IF NOT EXISTS training_sessions (
+    id TEXT PRIMARY KEY,
+    meeting_id TEXT NOT NULL,
+    meeting_title TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    user_name TEXT NOT NULL,
+    course TEXT NOT NULL,
+    required_seconds INTEGER NOT NULL,
+    credited_seconds INTEGER NOT NULL DEFAULT 0,
+    interruptions INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'completed', 'incomplete')),
+    started_at INTEGER NOT NULL,
+    last_heartbeat_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    ended_at INTEGER
+  )`);
+  await runQuery(
+    `CREATE INDEX IF NOT EXISTS idx_training_sessions_user_started
+     ON training_sessions (user_id, started_at DESC)`
+  );
+  await runQuery(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_training_sessions_one_active_user
+     ON training_sessions (user_id) WHERE status IN ('active', 'paused')`
+  );
 
   // เพิ่มข้อมูลตั้งต้นหากยังไม่มีข้อมูลในระบบ
   const existingChannels = await allQuery(`SELECT * FROM channels`);
@@ -246,6 +285,327 @@ db.serialize(async () => {
 });
 
 // ==================== API ENDPOINTS ====================
+
+const serializeTrainingSession = (row) => ({
+  id: row.id,
+  meetingId: row.meeting_id,
+  meetingTitle: row.meeting_title,
+  userId: row.user_id,
+  userName: row.user_name,
+  course: row.course,
+  requiredSeconds: row.required_seconds,
+  creditedSeconds: row.credited_seconds,
+  interruptions: row.interruptions,
+  status: row.status,
+  startedAt: row.started_at,
+  lastHeartbeatAt: row.last_heartbeat_at,
+  completedAt: row.completed_at,
+  endedAt: row.ended_at,
+});
+
+app.post('/api/training-sessions', async (req, res) => {
+  try {
+    const {
+      meetingId,
+      meetingTitle,
+      userId,
+      userName,
+      course,
+      requiredSeconds,
+    } = req.body;
+    const normalizedRequiredSeconds = Number(requiredSeconds);
+    if (
+      !meetingId ||
+      !meetingTitle ||
+      !userId ||
+      !userName ||
+      !course ||
+      !Number.isSafeInteger(normalizedRequiredSeconds) ||
+      normalizedRequiredSeconds < 1 ||
+      normalizedRequiredSeconds > 12 * 60 * 60
+    ) {
+      return res.status(400).json({ error: 'Invalid training session details.' });
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const activeSession = await getQuery(
+      `SELECT * FROM training_sessions
+       WHERE user_id = ? AND status IN ('active', 'paused')
+       ORDER BY started_at DESC LIMIT 1`,
+      [String(userId)]
+    );
+    if (activeSession) {
+      if (now - activeSession.last_heartbeat_at > ATTENDANCE_RESUME_GRACE_SECONDS) {
+        await runQuery(
+          `UPDATE training_sessions SET status = 'incomplete', ended_at = ?
+           WHERE id = ? AND status IN ('active', 'paused')`,
+          [now, activeSession.id]
+        );
+      } else {
+        if (
+          now - activeSession.last_heartbeat_at > ATTENDANCE_HEARTBEAT_MAX_GAP_SECONDS &&
+          activeSession.status === 'active'
+        ) {
+          await runQuery(
+            `UPDATE training_sessions
+             SET status = 'paused', interruptions = interruptions + 1, last_heartbeat_at = ?
+             WHERE id = ?`,
+            [now, activeSession.id]
+          );
+        }
+        return res.status(409).json({
+          error: 'An active training session already exists.',
+          session: serializeTrainingSession(activeSession),
+        });
+      }
+    }
+
+    const id = randomUUID();
+    await runQuery(
+      `INSERT INTO training_sessions (
+         id, meeting_id, meeting_title, user_id, user_name, course,
+         required_seconds, credited_seconds, interruptions, status,
+         started_at, last_heartbeat_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 'active', ?, ?)`,
+      [
+        id,
+        String(meetingId),
+        String(meetingTitle).trim(),
+        String(userId),
+        String(userName).trim(),
+        String(course),
+        normalizedRequiredSeconds,
+        now,
+        now,
+      ]
+    );
+    const session = await getQuery(`SELECT * FROM training_sessions WHERE id = ?`, [id]);
+    return res.status(201).json({ session: serializeTrainingSession(session) });
+  } catch (error) {
+    if (error.code === 'SQLITE_CONSTRAINT') {
+      return res.status(409).json({ error: 'An active training session already exists.' });
+    }
+    console.error('Failed to start training session:', error);
+    return res.status(500).json({ error: 'Could not start the training session.' });
+  }
+});
+
+app.get('/api/training-sessions/active/:userId', async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const now = Math.floor(Date.now() / 1000);
+    let session = await getQuery(
+      `SELECT * FROM training_sessions
+       WHERE user_id = ? AND status IN ('active', 'paused')
+       ORDER BY started_at DESC LIMIT 1`,
+      [userId]
+    );
+    if (!session) return res.json({ session: null });
+
+    const inactiveSeconds = now - session.last_heartbeat_at;
+    if (inactiveSeconds > ATTENDANCE_RESUME_GRACE_SECONDS) {
+      await runQuery(
+        `UPDATE training_sessions SET status = 'incomplete', ended_at = ?
+         WHERE id = ?`,
+        [now, session.id]
+      );
+      return res.json({ session: null });
+    }
+
+    if (inactiveSeconds > ATTENDANCE_HEARTBEAT_MAX_GAP_SECONDS && session.status === 'active') {
+      await runQuery(
+        `UPDATE training_sessions
+         SET status = 'paused', interruptions = interruptions + 1, last_heartbeat_at = ?
+         WHERE id = ?`,
+        [now, session.id]
+      );
+      session = {
+        ...session,
+        status: 'paused',
+        interruptions: session.interruptions + 1,
+        last_heartbeat_at: now,
+      };
+    }
+    return res.json({ session: serializeTrainingSession(session) });
+  } catch (error) {
+    console.error('Failed to get active training session:', error);
+    return res.status(500).json({ error: 'Could not load the active training session.' });
+  }
+});
+
+app.get('/api/training-sessions/:userId', async (req, res) => {
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    await runQuery(
+      `UPDATE training_sessions
+       SET status = 'incomplete', ended_at = ?
+       WHERE user_id = ? AND status IN ('active', 'paused')
+         AND ? - last_heartbeat_at > ?`,
+      [now, req.params.userId, now, ATTENDANCE_RESUME_GRACE_SECONDS]
+    );
+    await runQuery(
+      `UPDATE training_sessions
+       SET status = 'paused', interruptions = interruptions + 1, last_heartbeat_at = ?
+       WHERE user_id = ? AND status = 'active'
+         AND ? - last_heartbeat_at > ?`,
+      [now, req.params.userId, now, ATTENDANCE_HEARTBEAT_MAX_GAP_SECONDS]
+    );
+    const rows = await allQuery(
+      `SELECT * FROM training_sessions WHERE user_id = ? ORDER BY started_at DESC`,
+      [req.params.userId]
+    );
+    return res.json({ sessions: rows.map(serializeTrainingSession) });
+  } catch (error) {
+    console.error('Failed to get training session history:', error);
+    return res.status(500).json({ error: 'Could not load training session history.' });
+  }
+});
+
+app.post('/api/training-sessions/:id/heartbeat', async (req, res) => {
+  try {
+    const userId = String(req.body.userId || '');
+    const session = await getQuery(
+      `SELECT * FROM training_sessions WHERE id = ? AND user_id = ?`,
+      [req.params.id, userId]
+    );
+    if (!session) return res.status(404).json({ error: 'Training session not found.' });
+    if (['completed', 'incomplete'].includes(session.status)) {
+      return res.status(409).json({
+        error: 'This training session has ended.',
+        session: serializeTrainingSession(session),
+      });
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const inactiveSeconds = now - session.last_heartbeat_at;
+    if (inactiveSeconds > ATTENDANCE_RESUME_GRACE_SECONDS) {
+      await runQuery(
+        `UPDATE training_sessions SET status = 'incomplete', ended_at = ? WHERE id = ?`,
+        [now, session.id]
+      );
+      return res.status(410).json({ error: 'The resume period has expired.' });
+    }
+
+    if (session.status === 'paused') {
+      return res.json({ session: serializeTrainingSession(session) });
+    }
+
+    if (inactiveSeconds > ATTENDANCE_HEARTBEAT_MAX_GAP_SECONDS) {
+      await runQuery(
+        `UPDATE training_sessions
+         SET interruptions = interruptions + 1, status = 'paused', last_heartbeat_at = ?
+         WHERE id = ?`,
+        [now, session.id]
+      );
+      const pausedSession = await getQuery(`SELECT * FROM training_sessions WHERE id = ?`, [
+        session.id,
+      ]);
+      return res.json({ session: serializeTrainingSession(pausedSession) });
+    }
+
+    const creditedDelta =
+      inactiveSeconds > 0 ? inactiveSeconds : 0;
+    const creditedSeconds = session.credited_seconds + creditedDelta;
+    const completed = creditedSeconds >= session.required_seconds;
+    await runQuery(
+      `UPDATE training_sessions
+       SET credited_seconds = ?, status = ?, last_heartbeat_at = ?, completed_at = ?
+       WHERE id = ?`,
+      [
+        creditedSeconds,
+        completed ? 'completed' : 'active',
+        now,
+        completed ? now : null,
+        session.id,
+      ]
+    );
+    const updatedSession = await getQuery(`SELECT * FROM training_sessions WHERE id = ?`, [
+      session.id,
+    ]);
+    return res.json({ session: serializeTrainingSession(updatedSession) });
+  } catch (error) {
+    console.error('Failed to record training heartbeat:', error);
+    return res.status(500).json({ error: 'Could not record training attendance.' });
+  }
+});
+
+app.post('/api/training-sessions/:id/resume', async (req, res) => {
+  try {
+    const session = await getQuery(
+      `SELECT * FROM training_sessions WHERE id = ? AND user_id = ?`,
+      [req.params.id, String(req.body.userId || '')]
+    );
+    if (!session) return res.status(404).json({ error: 'Training session not found.' });
+    if (['completed', 'incomplete'].includes(session.status)) {
+      return res.status(409).json({ error: 'This training session has ended.' });
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    if (now - session.last_heartbeat_at > ATTENDANCE_RESUME_GRACE_SECONDS) {
+      await runQuery(
+        `UPDATE training_sessions SET status = 'incomplete', ended_at = ? WHERE id = ?`,
+        [now, session.id]
+      );
+      return res.status(410).json({ error: 'The resume period has expired.' });
+    }
+
+    const creditedSeconds = session.credited_seconds;
+    const completed = creditedSeconds >= session.required_seconds;
+    await runQuery(
+      `UPDATE training_sessions
+       SET credited_seconds = ?, interruptions = interruptions + ?,
+           status = ?, last_heartbeat_at = ?, completed_at = ?
+       WHERE id = ?`,
+      [
+        creditedSeconds,
+        session.status === 'active' &&
+        now - session.last_heartbeat_at > ATTENDANCE_HEARTBEAT_MAX_GAP_SECONDS
+          ? 1
+          : 0,
+        completed ? 'completed' : 'active',
+        now,
+        completed ? now : null,
+        session.id,
+      ]
+    );
+    const resumedSession = await getQuery(`SELECT * FROM training_sessions WHERE id = ?`, [
+      session.id,
+    ]);
+    return res.json({ session: serializeTrainingSession(resumedSession) });
+  } catch (error) {
+    console.error('Failed to resume training session:', error);
+    return res.status(500).json({ error: 'Could not resume the training session.' });
+  }
+});
+
+app.post('/api/training-sessions/:id/finish', async (req, res) => {
+  try {
+    const session = await getQuery(
+      `SELECT * FROM training_sessions WHERE id = ? AND user_id = ?`,
+      [req.params.id, String(req.body.userId || '')]
+    );
+    if (!session) return res.status(404).json({ error: 'Training session not found.' });
+    if (session.status === 'completed') {
+      return res.json({ session: serializeTrainingSession(session) });
+    }
+    if (session.status === 'incomplete') {
+      return res.json({ session: serializeTrainingSession(session) });
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    await runQuery(
+      `UPDATE training_sessions SET status = 'incomplete', ended_at = ? WHERE id = ?`,
+      [now, session.id]
+    );
+    const updatedSession = await getQuery(`SELECT * FROM training_sessions WHERE id = ?`, [
+      session.id,
+    ]);
+    return res.json({ session: serializeTrainingSession(updatedSession) });
+  } catch (error) {
+    console.error('Failed to finish training session:', error);
+    return res.status(500).json({ error: 'Could not finish the training session.' });
+  }
+});
 
 // ดึงข้อมูลทั้งหมดในระบบ
 app.get('/api/init', async (req, res) => {
