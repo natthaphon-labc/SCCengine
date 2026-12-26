@@ -1,1 +1,4 @@
 @import "tailwindcss";
+
+/* Keep native dropdowns aligned with adjacent actions across forms and toolbars. */
+select, div:has(> select) > button { min-height: 44px; }

@@ -91,14 +91,27 @@ export function formatFileSize(bytes) {
 
 export function normalizeChapterAttachments(chapter) {
   if (!chapter) return [];
+  if (chapter.attachmentsVersion === 1 && Array.isArray(chapter.attachments) && chapter.attachments.length === 0) return [];
   if (Array.isArray(chapter.attachments) && chapter.attachments.length > 0) {
-    return chapter.attachments;
+    return chapter.attachments
+      .map((attachment, index) => ({
+        ...attachment,
+        id: attachment.id || `legacy-att-${index + 1}`,
+        name: attachment.name || attachment.displayTitle || 'Document',
+        displayTitle: attachment.displayTitle || attachment.name || 'Document',
+        sortOrder: Number.isFinite(Number(attachment.sortOrder))
+          ? Number(attachment.sortOrder)
+          : index,
+      }))
+      .sort((first, second) => first.sortOrder - second.sortOrder);
   }
   if (chapter.fileStorageId || chapter.fileUrl || chapter.fileName) {
     return [
       {
         id: 'legacy-att-1',
         name: chapter.fileName || chapter.fileUrl || 'Document',
+        displayTitle: chapter.displayTitle || chapter.fileName || chapter.fileUrl || 'Document',
+        sortOrder: 0,
         url: chapter.fileUrl || '',
         fileStorageId: chapter.fileStorageId || '',
         mimeType: chapter.fileMimeType || '',

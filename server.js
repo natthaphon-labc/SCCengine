@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
@@ -12,12 +13,47 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3001;
+const isProduction = process.env.NODE_ENV === 'production';
 
-app.use(cors());
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+const isDevLanOrigin = (origin) => {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname;
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+      return true;
+    }
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!ipv4) return false;
+    const [, a, b, c, d] = ipv4.map(Number);
+    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return false;
+    return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+  } catch {
+    return false;
+  }
+};
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.includes(origin)) return callback(null, true);
+      if (!isProduction && isDevLanOrigin(origin)) return callback(null, true);
+      return callback(null, false);
+    },
+  })
+);
 app.use(express.json());
 
 // สร้างโฟลเดอร์ uploads สำหรับเก็บไฟล์จริง
-const uploadDir = path.join(__dirname, 'uploads');
+const uploadDir = process.env.UPLOADS_DIR
+  ? path.resolve(process.env.UPLOADS_DIR)
+  : path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
@@ -64,10 +100,11 @@ const getQuery = (sql, params = []) =>
   });
 
 const ATTENDANCE_HEARTBEAT_MAX_GAP_SECONDS = 120;
+const ATTENDANCE_MAX_CREDIT_STEP_SECONDS = 45;
 const ATTENDANCE_RESUME_GRACE_SECONDS = 10 * 60;
 
 // สร้างตารางและข้อมูลเริ่มต้น
-db.serialize(async () => {
+async function initDb() {
   await runQuery(`CREATE TABLE IF NOT EXISTS channels (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL
@@ -282,7 +319,7 @@ db.serialize(async () => {
       ('อบรมเชิงปฏิบัติการระบบ IT และความปลอดภัย', '28 พ.ย. 2026', '13:30 - 16:00 น.', 'ณัฐพล (IT)', 'ห้องอบรม 2')
     `);
   }
-});
+}
 
 // ==================== API ENDPOINTS ====================
 
@@ -342,6 +379,7 @@ app.post('/api/training-sessions', async (req, res) => {
           [now, activeSession.id]
         );
       } else {
+        let latestSession = activeSession;
         if (
           now - activeSession.last_heartbeat_at > ATTENDANCE_HEARTBEAT_MAX_GAP_SECONDS &&
           activeSession.status === 'active'
@@ -352,10 +390,14 @@ app.post('/api/training-sessions', async (req, res) => {
              WHERE id = ?`,
             [now, activeSession.id]
           );
+          latestSession =
+            (await getQuery(`SELECT * FROM training_sessions WHERE id = ?`, [
+              activeSession.id,
+            ])) || activeSession;
         }
         return res.status(409).json({
           error: 'An active training session already exists.',
-          session: serializeTrainingSession(activeSession),
+          session: serializeTrainingSession(latestSession),
         });
       }
     }
@@ -504,8 +546,13 @@ app.post('/api/training-sessions/:id/heartbeat', async (req, res) => {
     }
 
     const creditedDelta =
-      inactiveSeconds > 0 ? inactiveSeconds : 0;
-    const creditedSeconds = session.credited_seconds + creditedDelta;
+      inactiveSeconds > 0
+        ? Math.min(inactiveSeconds, ATTENDANCE_MAX_CREDIT_STEP_SECONDS)
+        : 0;
+    const creditedSeconds = Math.min(
+      session.required_seconds,
+      session.credited_seconds + creditedDelta
+    );
     const completed = creditedSeconds >= session.required_seconds;
     await runQuery(
       `UPDATE training_sessions
@@ -687,10 +734,13 @@ app.post('/api/posts/:id/replies', async (req, res) => {
 // อัปโหลดเอกสารจริงลงเซิร์ฟเวอร์
 app.post('/api/documents', upload.single('file'), async (req, res) => {
   try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No file uploaded.' });
+    }
     const { channel_id, uploaded_by, required, summary } = req.body;
     const originalName = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
     const id = `doc-${Date.now()}`;
-    const fileUrl = `http://localhost:${PORT}/uploads/${req.file.filename}`;
+    const fileUrl = `/uploads/${req.file.filename}`;
     const size = `${(req.file.size / (1024 * 1024)).toFixed(2)} MB`;
     const updatedAt = 'วันนี้';
     const isReq = required === 'true' || required === '1' ? 1 : 0;
@@ -787,6 +837,14 @@ app.post('/api/notifications/read-all', async (req, res) => {
   res.json({ success: true });
 });
 
-app.listen(PORT, () => {
-  console.log(`✅ Training Backend Server พร้อมใช้งานที่ http://localhost:${PORT}`);
+async function startServer() {
+  await initDb();
+  app.listen(PORT, () => {
+    console.log(`✅ Training Backend Server พร้อมใช้งานที่ http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((error) => {
+  console.error('Failed to initialize database or start server:', error);
+  process.exit(1);
 });

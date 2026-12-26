@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import DOMPurify from 'dompurify';
 import {
   Download,
   ExternalLink,
@@ -17,6 +18,9 @@ import {
   RotateCw,
   ZoomIn,
   ZoomOut,
+  Video,
+  Play,
+  CheckCircle2,
   X,
 } from 'lucide-react';
 let pdfJsPromise = null;
@@ -110,7 +114,7 @@ function getKindMeta(kind, lang) {
       return {
         label: th ? 'วิดีโอ' : 'Video',
         badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
-        Icon: Globe,
+        Icon: Video,
       };
     default:
       return {
@@ -213,24 +217,37 @@ function PdfDocumentViewer({ src, name, lang, isExpanded, onToggleExpanded }) {
   const zoomIn = () => setZoom((current) => (current === 'fit' ? 125 : Math.min(current + 25, 300)));
   const zoomOut = () => setZoom((current) => (current === 'fit' ? 75 : Math.max(current - 25, 50)));
 
+  useEffect(() => {
+    if (!isExpanded) return undefined;
+    const onKeyDown = (event) => {
+      if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName) || event.target?.isContentEditable) return;
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        setPageNumber((current) => Math.max(1, Math.min(pageCount, current + (event.key === 'ArrowRight' ? 1 : -1))));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isExpanded, pageCount]);
+
   return (
     <div className="flex flex-col bg-[#f3f4f6]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-white px-3 py-2 text-xs">
         <div className="flex items-center gap-1.5">
-          <button type="button" onClick={() => setPage(pageNumber - 1)} disabled={pageNumber <= 1} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100 disabled:opacity-30" title="Previous page">
+          <button type="button" onClick={() => setPage(pageNumber - 1)} disabled={pageNumber <= 1} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100 disabled:opacity-30" title={lang === 'th' ? 'หน้าก่อนหน้า' : 'Previous page'}>
             <ChevronLeft className="h-4 w-4" />
           </button>
           <span className="min-w-16 text-center font-semibold text-gray-700">
             {pageCount ? `${pageNumber} / ${pageCount}` : '—'}
           </span>
-          <button type="button" onClick={() => setPage(pageNumber + 1)} disabled={pageNumber >= pageCount} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100 disabled:opacity-30" title="Next page">
+          <button type="button" onClick={() => setPage(pageNumber + 1)} disabled={pageNumber >= pageCount} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100 disabled:opacity-30" title={lang === 'th' ? 'หน้าถัดไป' : 'Next page'}>
             <ChevronRight className="h-4 w-4" />
           </button>
         </div>
         <div className="flex items-center gap-1.5">
-          <button type="button" onClick={zoomOut} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100" title="Zoom out"><ZoomOut className="h-4 w-4" /></button>
-          <span className="min-w-12 text-center font-semibold text-gray-600">{zoom === 'fit' ? 'พอดี' : `${zoom}%`}</span>
-          <button type="button" onClick={zoomIn} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100" title="Zoom in"><ZoomIn className="h-4 w-4" /></button>
+          <button type="button" onClick={zoomOut} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100" title={lang === 'th' ? 'ย่อ' : 'Zoom out'}><ZoomOut className="h-4 w-4" /></button>
+          <span className="min-w-12 text-center font-semibold text-gray-600">{zoom === 'fit' ? (lang === 'th' ? 'พอดี' : 'Fit') : `${zoom}%`}</span>
+          <button type="button" onClick={zoomIn} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100" title={lang === 'th' ? 'ขยาย' : 'Zoom in'}><ZoomIn className="h-4 w-4" /></button>
           <button type="button" onClick={() => setZoom('fit')} className="rounded-md border border-gray-200 px-2 py-1 font-semibold text-gray-600 hover:bg-gray-50">{lang === 'th' ? 'พอดีความกว้าง' : 'Fit width'}</button>
           <button
             type="button"
@@ -241,10 +258,10 @@ function PdfDocumentViewer({ src, name, lang, isExpanded, onToggleExpanded }) {
             {isExpanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
             <span>{isExpanded ? (lang === 'th' ? 'ย่อ' : 'Exit') : (lang === 'th' ? 'เต็มจอ' : 'Full screen')}</span>
           </button>
-          <button type="button" onClick={() => setRotation((value) => (value + 90) % 360)} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100" title="Rotate"><RotateCw className="h-4 w-4" /></button>
+          <button type="button" onClick={() => setRotation((value) => (value + 90) % 360)} className="rounded-md p-1.5 text-gray-600 hover:bg-gray-100" title={lang === 'th' ? 'หมุน' : 'Rotate'}><RotateCw className="h-4 w-4" /></button>
         </div>
       </div>
-      <div ref={viewportRef} className={`${isExpanded ? 'h-[calc(100vh-150px)]' : 'h-[480px]'} relative overflow-auto p-4`}>
+      <div ref={viewportRef} className={`${isExpanded ? 'h-[calc(100vh-180px)]' : 'h-[70vh] min-h-[520px]'} relative overflow-auto p-4`}>
         {rendering && <div className="absolute inset-0 z-10 flex items-center justify-center bg-gray-100/70 text-xs text-gray-500"><Loader2 className="mr-2 h-5 w-5 animate-spin text-[#4B89F3]" />{lang === 'th' ? 'กำลังแสดงเอกสาร...' : 'Rendering document...'}</div>}
         {pdfError ? (
           <div className="space-y-3">
@@ -296,8 +313,6 @@ function AttachmentPreview({ attachment, kind, locked }) {
           return;
         }
         if (!record?.data && attachment?.url && kind === 'video') {
-          const external = parseTrainingExternalUrl(attachment.url);
-          if (external?.kind !== 'video') setPreviewUrl(attachment.url);
           return;
         }
         if (!record?.data && !(attachment?.url && kind === 'pdf')) return;
@@ -333,7 +348,7 @@ function AttachmentPreview({ attachment, kind, locked }) {
           const video = document.createElement('video');
           previewVideo = video;
           video.muted = true;
-          video.preload = 'auto';
+          video.preload = 'metadata';
           video.src = objectUrl;
           const poster = await new Promise((resolve) => {
             const finish = (value) => {
@@ -360,8 +375,6 @@ function AttachmentPreview({ attachment, kind, locked }) {
             setPreviewUrl(poster);
             URL.revokeObjectURL(objectUrl);
             objectUrl = '';
-          } else if (!cancelled) {
-            setPreviewUrl(objectUrl);
           } else {
             URL.revokeObjectURL(objectUrl);
             objectUrl = '';
@@ -403,7 +416,7 @@ function AttachmentPreview({ attachment, kind, locked }) {
       ) : previewUrl && kind === 'pdf' ? (
         <img src={previewUrl} alt="" className="h-full w-full object-cover object-top" />
       ) : kind === 'video' ? (
-        'VDO'
+        <span className="flex h-full w-full items-center justify-center bg-gradient-to-br from-blue-100 to-indigo-200 text-blue-700"><Play className="h-10 w-10 rounded-full bg-white/80 p-2 shadow-sm" fill="currentColor" /></span>
       ) : (
         <FileText className="h-8 w-8" />
       )}
@@ -418,10 +431,24 @@ export default function TrainingDocumentViewer({
   watchedVideoIds = [],
   onVideoWatched,
   studyLayout = false,
+  canDownload = false,
+  onMarkLessonComplete,
 }) {
   const attachments = useMemo(() => normalizeChapterAttachments(chapter), [chapter]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [isExpanded, setIsExpanded] = useState(false);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [chapter?.id]);
+  useEffect(() => {
+    if (!isExpanded) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setIsExpanded(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isExpanded]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -438,7 +465,11 @@ export default function TrainingDocumentViewer({
   const pptxContainerRef = useRef(null);
   const pptxPreviewerRef = useRef(null);
 
-  const activeAtt = attachments[activeIndex] || null;
+  const visibleIndex = Math.min(activeIndex, Math.max(0, attachments.length - 1));
+  const activeAtt = attachments[visibleIndex] || null;
+  const activeStorageId = activeAtt?.fileStorageId;
+  const activeUrl = activeAtt?.url;
+  const activeMimeType = activeAtt?.mimeType;
   const activeVideoLocked = activeAtt && lockedVideoIds.includes(activeAtt.id);
   const activeVideoWatched = activeAtt && watchedVideoIds.includes(activeAtt.id);
 
@@ -486,21 +517,19 @@ export default function TrainingDocumentViewer({
       setBlobUrl('');
       setPptxSlideCount(0);
 
-      if (!activeAtt) return;
-
       // Placeholder (e.g., seeded sample chapter without actual uploaded file)
-      if (!activeAtt.fileStorageId && !activeAtt.url) {
+      if (!activeStorageId && !activeUrl) {
         return;
       }
 
       // External URL / Google Workspace / Embed link
-      if (!activeAtt.fileStorageId && activeAtt.url) {
+      if (!activeStorageId && activeUrl) {
         return;
       }
 
       setLoading(true);
       try {
-        const record = await getTrainingFile(activeAtt.fileStorageId);
+        const record = await getTrainingFile(activeStorageId);
         if (cancelled) return;
 
         if (!record || !record.data) {
@@ -517,7 +546,7 @@ export default function TrainingDocumentViewer({
 
         const effectiveMime =
           record.type ||
-          activeAtt.mimeType ||
+          activeMimeType ||
           (kind === 'pdf' ? 'application/pdf' : 'application/octet-stream');
         const fileBlob = new Blob([record.data], { type: effectiveMime });
         createdObjectUrl = URL.createObjectURL(fileBlob);
@@ -573,7 +602,7 @@ export default function TrainingDocumentViewer({
         URL.revokeObjectURL(createdObjectUrl);
       }
     };
-  }, [activeAtt, kind, lang]);
+  }, [activeStorageId, activeUrl, activeMimeType, kind, lang]);
 
   // Render PowerPoint slides whenever rawRecord / pptxMode / expanded changes
   useEffect(() => {
@@ -637,12 +666,11 @@ export default function TrainingDocumentViewer({
     };
   }, [kind, rawRecord, pptxMode, isExpanded, lang]);
 
-  if (attachments.length === 0) return null;
-
   const meta = getKindMeta(kind, lang);
   const KindIcon = meta.Icon;
 
   const handleDownloadFile = () => {
+    if (!canDownload) return;
     if (blobUrl) {
       const a = document.createElement('a');
       a.href = blobUrl;
@@ -735,6 +763,7 @@ export default function TrainingDocumentViewer({
             <video
               src={blobUrl || activeAtt.url}
               controls
+              controlsList={canDownload ? undefined : 'nodownload'}
               playsInline
               onEnded={() => onVideoWatched?.(activeAtt.id)}
               className={
@@ -811,7 +840,7 @@ export default function TrainingDocumentViewer({
             allowFullScreen
             className={
               studyLayout && !isExpanded
-                ? 'h-[48vh] max-h-[520px] w-full border-0 bg-white'
+                ? 'h-[70vh] min-h-[520px] w-full border-0 bg-white'
                 : `w-full border-0 bg-white ${isExpanded ? 'h-[calc(100vh-150px)]' : 'h-[460px]'}`
             }
           />
@@ -822,7 +851,7 @@ export default function TrainingDocumentViewer({
                   ? '💡 หากไฟล์ Google ไม่แสดงผล กรุณาตรวจสอบว่าเจ้าของไฟล์ตั้งสิทธิ์แชร์เป็น "ทุกคนที่มีลิงก์สามารถดูได้"'
                   : '💡 If blank, ensure the Google file sharing is set to "Anyone with the link can view".'}
               </span>
-              <a
+              {canDownload && <a
                 href={parsedExternal.openUrl}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -830,7 +859,7 @@ export default function TrainingDocumentViewer({
               >
                 <span>{lang === 'th' ? 'เปิดในแท็บใหม่' : 'Open in New Tab'}</span>
                 <ExternalLink className="w-3 h-3" />
-              </a>
+              </a>}
             </div>
           )}
         </div>
@@ -863,11 +892,11 @@ export default function TrainingDocumentViewer({
           <div
             className="bg-white max-w-3xl mx-auto p-6 sm:p-8 rounded-xl border border-gray-200 shadow-2xs text-sm text-gray-800 leading-relaxed [&_h1]:text-xl [&_h1]:font-bold [&_h1]:text-gray-900 [&_h1]:mt-4 [&_h1]:mb-2 [&_h2]:text-lg [&_h2]:font-bold [&_h2]:text-gray-900 [&_h2]:mt-4 [&_h2]:mb-2 [&_h3]:text-base [&_h3]:font-semibold [&_h3]:mt-3 [&_h3]:mb-1.5 [&_p]:my-2 [&_ul]:list-disc [&_ul]:pl-6 [&_ul]:my-2 [&_ol]:list-decimal [&_ol]:pl-6 [&_ol]:my-2 [&_table]:w-full [&_table]:border-collapse [&_table]:my-3 [&_th]:border [&_th]:border-gray-300 [&_th]:bg-gray-50 [&_th]:px-3 [&_th]:py-2 [&_th]:text-left [&_td]:border [&_td]:border-gray-300 [&_td]:px-3 [&_td]:py-2 [&_img]:max-w-full [&_img]:rounded-lg [&_img]:my-3"
             dangerouslySetInnerHTML={{
-              __html:
-                wordHtml ||
-                `<p class="text-gray-400 italic">${
-                  lang === 'th' ? 'ไม่พบข้อความในเอกสาร Word นี้' : 'No readable content found in this Word document.'
-                }</p>`,
+              __html: wordHtml
+                ? DOMPurify.sanitize(wordHtml)
+                : `<p class="text-gray-400 italic">${
+                    lang === 'th' ? 'ไม่พบข้อความในเอกสาร Word นี้' : 'No readable content found in this Word document.'
+                  }</p>`,
             }}
           />
         </div>
@@ -964,8 +993,8 @@ export default function TrainingDocumentViewer({
             {currentSheet.rows.length > 500 && (
               <div className="px-4 py-2 text-[11px] text-amber-700 bg-amber-50 border-t border-amber-200">
                 {lang === 'th'
-                  ? `แสดงตัวอย่าง 500 แถวแรกจากทั้งหมด ${currentSheet.rows.length} แถว (กดดาวน์โหลดเพื่อดูทั้งหมด)`
-                  : `Showing first 500 of ${currentSheet.rows.length} rows. Download file to view all rows.`}
+                  ? `แสดงตัวอย่าง 500 แถวแรกจากทั้งหมด ${currentSheet.rows.length} แถว${canDownload ? ' (ดาวน์โหลดเพื่อดูทั้งหมด)' : ''}`
+                  : `Showing first 500 of ${currentSheet.rows.length} rows.${canDownload ? ' Download the file to view all rows.' : ''}`}
               </div>
             )}
           </div>
@@ -1046,12 +1075,12 @@ export default function TrainingDocumentViewer({
             </div>
             <p className="text-amber-800/80">
               {lang === 'th'
-                ? 'แนะนำให้บันทึกเป็น .docx, .xlsx, .pptx, .pdf หรือวางลิงก์ Google Docs/Sheets/Slides — หรือกดดาวน์โหลดไฟล์ไปเปิดในเครื่องได้ครับ'
-                : 'Convert to .docx, .xlsx, .pptx, .pdf or use a Google Docs/Sheets/Slides link, or download the file below.'}
+                ? (canDownload ? 'ดาวน์โหลดไฟล์เพื่อเปิดในเครื่อง หรือติดต่อผู้จัดทำเพื่อเปลี่ยนรูปแบบไฟล์' : 'กรุณาติดต่อผู้จัดทำเพื่อเปลี่ยนรูปแบบไฟล์')
+                : (canDownload ? 'Download the file to open it, or ask the editor to change its format.' : 'Ask the editor to change the file format.')}
             </p>
           </div>
         </div>
-        {(blobUrl || activeAtt.url) && (
+        {canDownload && (blobUrl || activeAtt.url) && (
           <button
             type="button"
             onClick={handleDownloadFile}
@@ -1069,7 +1098,7 @@ export default function TrainingDocumentViewer({
     <div
       className={
         isExpanded
-          ? `${studyLayout ? 'fixed inset-2 md:inset-y-4 md:left-1/2 md:right-4' : 'fixed inset-4'} z-[60] bg-white rounded-2xl border border-gray-300 shadow-2xl flex flex-col overflow-hidden`
+          ? 'fixed inset-0 z-[75] h-screen w-screen bg-white shadow-2xl flex flex-col overflow-hidden'
           : 'rounded-xl border border-gray-200 bg-white overflow-hidden shadow-2xs'
       }
     >
@@ -1084,7 +1113,7 @@ export default function TrainingDocumentViewer({
             });
             const attMeta = getKindMeta(attKind, lang);
             const AttIcon = attMeta.Icon;
-            const active = idx === activeIndex;
+            const active = idx === visibleIndex;
             const locked = lockedVideoIds.includes(att.id);
             return (
               <button
@@ -1105,7 +1134,7 @@ export default function TrainingDocumentViewer({
                 ) : (
                   <AttIcon className="w-3.5 h-3.5 text-[#4B89F3]" />
                 )}
-                <span className="max-w-[180px] truncate">{att.name}</span>
+                <span className="max-w-[180px] truncate">{att.displayTitle || att.name}</span>
               </button>
             );
           })}
@@ -1122,7 +1151,7 @@ export default function TrainingDocumentViewer({
             <span>{meta.label}</span>
           </span>
           <span className="text-xs font-semibold text-gray-900 truncate">
-            {activeAtt?.name}
+            {activeAtt?.displayTitle || activeAtt?.name}
           </span>
           {activeAtt?.size > 0 && (
             <span className="text-[11px] text-gray-400 shrink-0">
@@ -1132,7 +1161,7 @@ export default function TrainingDocumentViewer({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {(blobUrl || parsedExternal?.openUrl) && (
+          {canDownload && (blobUrl || parsedExternal?.openUrl) && (
             <button
               type="button"
               onClick={handleDownloadFile}
@@ -1156,7 +1185,7 @@ export default function TrainingDocumentViewer({
               type="button"
               onClick={toggleExpanded}
               className="px-2.5 py-1 rounded-lg bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-              title={isExpanded ? 'Exit full screen' : 'View full screen'}
+              title={isExpanded ? (lang === 'th' ? 'ออกจากเต็มจอ' : 'Exit full screen') : (lang === 'th' ? 'ดูเต็มจอ' : 'View full screen')}
             >
               {isExpanded ? (
                 <>
@@ -1177,26 +1206,43 @@ export default function TrainingDocumentViewer({
               onClick={toggleExpanded}
               aria-label={lang === 'th' ? 'ปิดเต็มจอและกลับไปบทเรียน' : 'Exit full screen and return to lesson'}
               title={lang === 'th' ? 'กลับไปบทเรียน' : 'Return to lesson'}
-              className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-gray-700 hover:bg-rose-50 hover:text-rose-700"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-gray-200 bg-white text-gray-700 hover:bg-rose-50 hover:text-rose-700"
             >
               <X className="h-3.5 w-3.5" />
-              <span>{lang === 'th' ? 'กลับบทเรียน' : 'Back to lesson'}</span>
             </button>
           )}
         </div>
       </div>
 
+      {activeAtt?.description && <p className="whitespace-pre-line border-b border-gray-100 bg-white px-4 py-3 text-xs text-gray-600">{activeAtt.description}</p>}
+
       {/* Document Body */}
       <div className={isExpanded ? 'flex-1 overflow-auto' : ''}>{renderViewerBody()}</div>
+      {isExpanded && (
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-gray-200 bg-white px-4 py-3">
+          {visibleIndex + 1 < attachments.length && (
+            <button type="button" disabled={lockedVideoIds.includes(attachments[visibleIndex + 1]?.id)} onClick={() => setActiveIndex(visibleIndex + 1)} className="min-h-11 rounded-lg border border-gray-200 px-4 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-40">
+              {lang === 'th' ? 'สื่อถัดไป' : 'Next media'} →
+            </button>
+          )}
+          {onMarkLessonComplete && (
+            <button type="button" onClick={onMarkLessonComplete} className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-700">
+              <CheckCircle2 className="h-4 w-4" />
+              {(chapter.quizQuestions || []).length > 0
+                ? (lang === 'th' ? 'ไปทำแบบทดสอบ' : 'Take quiz')
+                : (lang === 'th' ? 'ทำเครื่องหมายว่าเรียนจบแล้ว' : 'Mark Lesson as Completed')}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 
-  // In a lesson, dock expanded media in the right half of the screen.
   if (isExpanded) {
     return (
       <>
         <div
-          className="fixed inset-0 z-[55] bg-black/60 backdrop-blur-[1px]"
+          className="fixed inset-0 z-[74] bg-black/60 backdrop-blur-[1px]"
           onClick={() => setIsExpanded(false)}
         />
         {viewerContent}
@@ -1206,11 +1252,11 @@ export default function TrainingDocumentViewer({
 
   if (studyLayout) {
     return (
-      <div className="grid min-h-0 flex-1 gap-4 overflow-hidden p-4 sm:p-6 md:grid-cols-2">
+      <div className="grid min-h-0 flex-1 gap-4 overflow-y-auto p-4 sm:p-6 lg:grid-cols-[minmax(0,2fr)_minmax(280px,1fr)] lg:overflow-hidden">
         <section className="min-h-0 overflow-y-auto rounded-xl bg-white p-4 shadow-sm sm:p-5">
           <div className="mb-2 flex items-start justify-between gap-3">
             <h2 className="min-w-0 text-xl font-bold text-gray-900">
-              {activeAtt?.name || chapter.title}
+              {activeAtt?.displayTitle || activeAtt?.name || chapter.title}
             </h2>
             {activeAtt && kind !== 'pdf' && (
               <button
@@ -1225,9 +1271,7 @@ export default function TrainingDocumentViewer({
               </button>
             )}
           </div>
-          <p className="mb-5 whitespace-pre-line text-sm leading-relaxed text-gray-600">
-            {chapter.description}
-          </p>
+          {activeAtt?.description && <p className="mb-3 whitespace-pre-line text-sm text-gray-600">{activeAtt.description}</p>}
           {activeAtt ? (
             <div className="overflow-hidden rounded-xl border border-gray-200 bg-white">
               {renderViewerBody()}
@@ -1250,7 +1294,10 @@ export default function TrainingDocumentViewer({
                 url: attachment.url,
               });
               const locked = lockedVideoIds.includes(attachment.id);
-              const selected = idx === activeIndex;
+              const selected = idx === visibleIndex;
+              const attachmentMeta = getKindMeta(attachmentKind, lang);
+              const isVideo = attachmentKind === 'video';
+              const watched = watchedVideoIds.includes(attachment.id);
               return (
                 <button
                   key={attachment.id || idx}
@@ -1270,11 +1317,13 @@ export default function TrainingDocumentViewer({
                   />
                   <span className="min-w-0">
                     <span className="block truncate text-base font-bold text-gray-900">
-                      {attachment.name}
+                      {attachment.displayTitle || attachment.name}
                     </span>
-                    <span className="mt-1 line-clamp-2 block text-sm leading-snug text-gray-500">
-                      {chapter.description ||
-                        (lang === 'th' ? 'เอกสารประกอบบทเรียน' : 'Lesson material')}
+                    <span className="mt-1 block text-xs text-gray-500">
+                      {attachmentMeta.label}{attachment.size ? ` · ${formatFileSize(attachment.size)}` : ''}
+                    </span>
+                    <span className="mt-1 block text-xs text-gray-500">
+                      {locked ? (lang === 'th' ? 'ยังไม่ปลดล็อก' : 'Locked') : isVideo ? (watched ? (lang === 'th' ? 'ดูจบแล้ว' : 'Watched') : (lang === 'th' ? 'ยังดูไม่จบ' : 'Not watched')) : selected ? (lang === 'th' ? 'กำลังดู' : 'Viewing') : (lang === 'th' ? 'พร้อมเปิดดู' : 'Ready to view')}
                     </span>
                   </span>
                 </button>
